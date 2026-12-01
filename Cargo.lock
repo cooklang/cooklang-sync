@@ -519,6 +519,7 @@ dependencies = [
  "rocket-multipart",
  "rocket_sync_db_pools",
  "serde",
+ "tempfile",
  "tokio",
  "tokio-test",
  "tokio-util",

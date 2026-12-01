@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::auth::user::User;
 use crate::auth::EntitledUser;
 
+mod client_version;
 mod db;
 mod middleware;
 mod models;
@@ -18,6 +19,7 @@ mod request;
 mod response;
 mod schema;
 
+use client_version::ClientVersion;
 use db::{has_files as db_has_files, insert_new_record, latest_for_path, list as db_list, Db};
 use models::{FileRecord, NewFileRecord};
 
@@ -44,6 +46,7 @@ impl From<diesel::result::Error> for CommitError {
 #[post("/commit?<uuid>", data = "<commit_payload>")]
 async fn commit(
     user: EntitledUser,
+    client_version: ClientVersion,
     clients: &State<Mutex<ActiveClients>>,
     db: Db,
     uuid: String,
@@ -70,6 +73,22 @@ async fn commit(
             };
 
             if let Some(existing) = existing {
+                // A delete from a client that does not sync the file's type
+                // is ignored: it only means the client's disk walk skipped
+                // the file. Applying it would remove the file from every
+                // device. Answering success stops the client retrying.
+                if r.deleted && !client_version.syncs_type_of(&r.path) {
+                    rocket::info!(
+                        "ignored delete from a client that does not sync the type: \
+                         user_id={} path={:?} client_version={:?} existing_id={}",
+                        r.user_id,
+                        r.path,
+                        client_version,
+                        existing.id
+                    );
+                    return Ok(Json(response::CommitResultStatus::Success(existing.id)));
+                }
+
                 if existing.chunk_ids == r.chunk_ids && existing.deleted == r.deleted {
                     rocket::info!(
                         "dedup: no-op commit user_id={} path={:?} existing_id={}",

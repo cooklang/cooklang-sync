@@ -32,6 +32,7 @@ mockall = "0.15"
 tokio-test = "0.4"
 proptest = "1.9"
 rocket = { version = "0.5", features = ["json"] }
+tempfile = "3.23"
 
 [features]
 default = ["database_sqlite"]

@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use log::{debug, error, trace};
 
-use crate::chunker::{estimated_chunk_size, Chunker};
+use crate::chunker::{estimated_chunk_size, is_listed, Chunker};
 use crate::connection::{get_connection, ConnectionPool};
 use crate::errors::SyncError;
 use crate::indexer::truncate_to_seconds;
@@ -390,8 +390,11 @@ async fn check_download(
                 continue;
             }
 
-            // Warm-up cache to include chunks from an old file
-            if chunker.exists(&d.path) {
+            // Warm-up cache to include chunks from an old file. Only for a
+            // type on the allowlist: `hashify` refuses any other, and a file
+            // a newer client syncs must not fail the whole pass. It is
+            // downloaded in full instead.
+            if chunker.exists(&d.path) && is_listed(Path::new(&d.path)) {
                 chunker.hashify(&d.path).await?;
             }
 

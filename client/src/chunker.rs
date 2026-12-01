@@ -269,6 +269,16 @@ impl InMemoryCache {
 pub const BINARY_EXTENSIONS: [&str; 8] =
     ["jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif"];
 
+/// Whether the file's type is on the sync allowlist: the only files this
+/// client indexes, hashes and uploads.
+///
+/// A newer client may sync types this one does not list. Such a file is still
+/// downloaded and recorded, so that it is there for the person to see; every
+/// change to it is left to the clients that know the type.
+pub fn is_listed(p: &Path) -> bool {
+    is_text(p) || is_binary(p)
+}
+
 pub fn is_binary(p: &Path) -> bool {
     p.extension()
         .and_then(|ext| ext.to_str())

@@ -8,6 +8,7 @@ mod common;
 use cooklang_sync_client::file_watcher::async_watcher;
 use futures::StreamExt;
 use notify::RecursiveMode;
+use notify_debouncer_mini::DebouncedEventBatch;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -40,9 +41,13 @@ async fn async_watcher_reports_file_creation() {
         .await
         .expect("watcher event should arrive before timeout");
 
-    let events = result
+    let events = match result
         .expect("channel should deliver at least one event")
-        .expect("watcher result should not be Err");
+        .expect("watcher result should not be Err")
+    {
+        DebouncedEventBatch::Events(events) => events,
+        other => panic!("expected a batch of path events, got {other:?}"),
+    };
     // On macOS with FSEvents the debouncer may report the parent directory
     // rather than the individual file; accept either the exact file path or
     // any ancestor directory that contains it.

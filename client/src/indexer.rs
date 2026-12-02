@@ -111,7 +111,7 @@ fn filter_eligible(p: &Path) -> bool {
     if p.is_symlink() {
         return false;
     }
-    let eligible = chunker::is_text(p) || chunker::is_binary(p);
+    let eligible = chunker::is_listed(p);
     if !eligible && p.is_file() {
         debug!(
             "not syncing {:?}: file type is not on the sync allowlist",
@@ -183,9 +183,23 @@ fn compare_records(
                 }
             }
             // When file from DB is not present on a disk
-            // we should mark it as deleted in DB
+            // we should mark it as deleted in DB.
+            //
+            // Unless its type is not on this client's allowlist: the disk
+            // listing never holds such a file, there or not, so its absence
+            // says nothing. The record came from a newer client that syncs
+            // the type, and marking it deleted would remove the file from
+            // every device (0.6.2 did that to the HEIC and WebP images that
+            // 0.6.3 started to sync).
             None => {
-                to_remove.push(build_delete_form(db_file, namespace_id));
+                if chunker::is_listed(Path::new(p)) {
+                    to_remove.push(build_delete_form(db_file, namespace_id));
+                } else {
+                    debug!(
+                        "leaving {:?} alone: its file type is not on the sync allowlist",
+                        p
+                    );
+                }
             }
         }
     }

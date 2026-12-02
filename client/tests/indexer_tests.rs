@@ -265,6 +265,86 @@ fn check_index_once_does_not_tombstone_just_downloaded_file() {
     assert!(!live[0].deleted, "downloaded file must not be soft-deleted by the indexer");
 }
 
+/// Seeds the registry the way the downloader does: a live row that carries a
+/// server jid, for a file another client committed.
+fn seed_downloaded(pool: &cooklang_sync_client::connection::ConnectionPool, rel: &str, size: i64) {
+    let conn = &mut get_connection(pool).unwrap();
+    let form = CreateForm {
+        jid: Some(42),
+        path: rel.to_string(),
+        deleted: false,
+        size,
+        modified_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        namespace_id: NS,
+    };
+    registry::create(conn, &vec![form]).expect("seed registry");
+}
+
+#[test]
+fn check_index_once_does_not_tombstone_a_downloaded_file_of_a_type_it_does_not_index() {
+    // A newer client can sync a file type this one does not know. The
+    // downloader saves it and records it, but the disk walk skips it, so the
+    // comparison saw a recorded file "missing from disk" and committed a
+    // delete: the older client removed the file from every device. That is
+    // what 0.6.2 did to the HEIC and WebP images 0.6.3 started to sync.
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    let rel = "photos/IMG_0001.jxl";
+    write(&storage, rel, b"not an indexed type");
+    seed_downloaded(&pool, rel, 19);
+
+    assert!(
+        !check_index_once(&pool, storage.path(), NS).unwrap(),
+        "nothing changed for the types this client indexes"
+    );
+
+    let conn = &mut get_connection(&pool).unwrap();
+    let rows: Vec<FileRecord> = file_records::table
+        .filter(file_records::path.eq(rel))
+        .select(FileRecord::as_select())
+        .load(conn)
+        .unwrap();
+    assert_eq!(rows.len(), 1, "no delete row may be added, got {:?}", rows);
+    assert!(!rows[0].deleted);
+    assert_eq!(rows[0].jid, Some(42), "nothing left to upload for the file");
+}
+
+#[test]
+fn check_index_once_leaves_a_recorded_file_of_an_unindexed_type_alone_when_it_is_gone() {
+    // Changes to a type this client does not index are another client's to
+    // report, a delete included: the walk could not have seen the file either
+    // way, so its absence says nothing.
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    seed_downloaded(&pool, "IMG_0001.jxl", 19);
+
+    assert!(!check_index_once(&pool, storage.path(), NS).unwrap());
+
+    let conn = &mut get_connection(&pool).unwrap();
+    let live = registry::non_deleted(conn, NS).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].path, "IMG_0001.jxl");
+}
+
+#[test]
+fn check_index_once_still_tombstones_an_indexed_type_next_to_an_unindexed_one() {
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    write(&storage, "IMG_0001.jxl", b"not an indexed type");
+    seed_downloaded(&pool, "IMG_0001.jxl", 19);
+    seed_downloaded(&pool, "gone.cook", 3);
+
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+
+    let conn = &mut get_connection(&pool).unwrap();
+    let live: Vec<String> = registry::non_deleted(conn, NS)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(live, vec!["IMG_0001.jxl".to_string()]);
+}
+
 #[test]
 fn check_index_once_on_empty_dir_is_noop() {
     let (pool, _dir) = common::fresh_client_pool();

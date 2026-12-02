@@ -1,6 +1,6 @@
 [package]
 name = "cooklang-sync-client"
-version = "0.6.2"
+version = "0.6.3"
 authors = ["Alexey Dubovskoy <alexey@cooklang.org>"]
 edition = "2021"
 description = "A client library for cooklang-sync"
@@ -19,14 +19,14 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 diesel = { version = "2.3", default-features = false, features = ["sqlite", "time", "r2d2", "32-column-tables"] }
-libsqlite3-sys = { version = "0.38", features = ["bundled"] }
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 diesel_migrations = { version = "2.3", features = ["sqlite"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 futures = "0.3"
 log = "0.4"
 memchr = "2"
-notify = "8.2"
-notify-debouncer-mini = "0.7"
+notify = "9.0"
+notify-debouncer-mini = "0.8"
 quick_cache = "0.7.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

@@ -9,6 +9,7 @@ use cooklang_sync_client::schema::file_records;
 use diesel::prelude::*;
 use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
+use notify_debouncer_mini::DebouncedEventBatch;
 use std::fs;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -58,7 +59,7 @@ async fn run_emits_update_event_on_initial_scan_and_on_subsequent_fs_event() {
     fs::write(storage.path().join("b.cook"), b"new").unwrap();
     // Empty payload is fine — the run loop re-scans regardless of event contents.
     fs_tx
-        .send(Ok(Vec::new()))
+        .send(Ok(DebouncedEventBatch::Events(Vec::new())))
         .await
         .expect("push synthetic debounce event");
 

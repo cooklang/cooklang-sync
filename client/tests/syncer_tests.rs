@@ -236,6 +236,70 @@ async fn check_download_once_writes_file_and_inserts_registry_row() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_download_once_replaces_an_existing_file_of_a_type_it_does_not_index() {
+    // A newer client syncs a type this one does not know, then changes the
+    // file. The copy already on disk cannot be hashed to warm the cache
+    // (`hashify` refuses the type), and that refusal used to fail the whole
+    // download pass, on every retry.
+    let scratch_dir = tempfile::TempDir::new().unwrap();
+    tokio::fs::write(scratch_dir.path().join("a.png"), b"new bytes").await.unwrap();
+    let scratch_cache = InMemoryCache::new(10, 1_000_000);
+    let mut scratch = Chunker::new(scratch_cache, scratch_dir.path().to_path_buf());
+    let ids = scratch.hashify("a.png").await.unwrap();
+    assert_eq!(ids.len(), 1, "a small binary file is one chunk");
+    let chunk_id = ids[0].clone();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": 12, "path": "IMG_0001.jxl", "deleted": false, "chunk_ids": chunk_id }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let boundary = "downloadbound";
+    let body = format!(
+        "--{b}\r\nX-Chunk-ID: {id}\r\nContent-Type: application/octet-stream\r\n\r\nnew bytes\r\n--{b}--\r\n",
+        b = boundary,
+        id = chunk_id
+    );
+    Mock::given(method("POST"))
+        .and(path("/chunks/download"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", format!("multipart/form-data; boundary={}", boundary).as_str())
+                .set_body_bytes(body.into_bytes()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let base = common::client_base();
+    tokio::fs::write(base.dir.path().join("IMG_0001.jxl"), b"old bytes").await.unwrap();
+    let remote = Remote::new(&server.uri(), TOKEN);
+    let chunker_arc = Arc::new(Mutex::new(base.chunker));
+    check_download_once(
+        &base.pool,
+        Arc::clone(&chunker_arc),
+        &remote,
+        base.dir.path(),
+        NS,
+    )
+    .await
+    .expect("a type this client does not index must not fail the download");
+
+    let bytes = tokio::fs::read(base.dir.path().join("IMG_0001.jxl")).await.expect("read");
+    assert_eq!(bytes, b"new bytes");
+
+    let conn = &mut get_connection(&base.pool).expect("checkout");
+    let rows = registry::non_deleted(conn, NS).expect("non_deleted");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].jid, Some(12));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn check_download_once_removes_local_file_and_appends_tombstone() {
     let server = MockServer::start().await;
 

@@ -11,9 +11,9 @@ use crate::auth::user::User;
 use crate::auth::EntitledUser;
 
 mod client_version;
-mod db;
-mod middleware;
-mod models;
+pub(crate) mod db;
+pub(crate) mod middleware;
+pub(crate) mod models;
 mod notification;
 mod request;
 mod response;

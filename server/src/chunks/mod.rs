@@ -156,20 +156,32 @@ struct ChunkIds<'a>(Vec<ChunkId<'a>>);
 async fn download_chunks(
     _user: EntitledUser,
     chunk_ids: Form<ChunkIds<'_>>,
-) -> MultipartStream<impl Stream<Item = MultipartSection<'_>>> {
+) -> Result<MultipartStream<impl Stream<Item = MultipartSection<'_>>>, Status> {
     let cloned_chunk_ids: Vec<_> = chunk_ids
         .0
         .iter()
-        .map(|chunk_id| {
-            let id = chunk_id.id().to_string(); // Assuming id is of type &str
-            let file_path = chunk_id.file_path(); // Assuming file_path is of type &str
-            (id, file_path)
-        })
+        .map(|chunk_id| (chunk_id.id().to_string(), chunk_id.file_path()))
         .collect();
 
-    MultipartStream::new_random(stream! {
+    // A chunk can be gone, e.g. garbage-collected after the client listed a
+    // record that has since been superseded. Failing the whole batch makes
+    // the client retry, and its next list returns the newer record.
+    if let Some((id, _)) = cloned_chunk_ids.iter().find(|(_, path)| !path.exists()) {
+        warn!("download of missing chunk {:?}", id);
+        return Err(Status::NotFound);
+    }
+
+    Ok(MultipartStream::new_random(stream! {
         for (id, file_path) in cloned_chunk_ids {
-            let file = File::open(file_path).await.expect("file present");
+            // Removed after the check above: end the response early. The
+            // client cannot assemble the file and retries.
+            let file = match File::open(&file_path).await {
+                Ok(file) => file,
+                Err(e) => {
+                    error!("chunk {:?} vanished during download: {:?}", id, e);
+                    break;
+                }
+            };
 
             let section = MultipartSection::new(file)
                 .add_header(ContentType::Text)
@@ -177,7 +189,7 @@ async fn download_chunks(
 
             yield section
         }
-    })
+    }))
 }
 
 pub fn stage() -> AdHoc {

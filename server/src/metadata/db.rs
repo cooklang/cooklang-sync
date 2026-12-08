@@ -79,21 +79,34 @@ pub fn list(conn: &mut DbConnection, user_id: i32, jid: i32) -> Result<Vec<FileR
         .load(conn)
 }
 
-/// `chunk_ids` of every live record: the latest record for each
-/// `(user_id, path)`, unless that record is a delete. Chunks referenced only
-/// by older records are never served again (`list` returns latest only).
-pub fn live_chunk_ids(conn: &mut DbConnection) -> Result<Vec<String>> {
+/// Row-by-row loading, so a full-table result is never buffered at once.
+/// Diesel's default mode buffers the whole result on Postgres.
+#[cfg(feature = "database_sqlite")]
+type StreamingMode = diesel::connection::DefaultLoadingMode;
+#[cfg(feature = "database_postgres")]
+type StreamingMode = diesel::pg::PgRowByRowLoadingMode;
+
+/// Calls `f` with the `chunk_ids` of every live record: the latest record
+/// for each `(user_id, path)`, unless that record is a delete. Chunks
+/// referenced only by older records are never served again (`list` returns
+/// latest only). Rows are streamed, not collected.
+pub fn for_each_live_chunk_ids(conn: &mut DbConnection, mut f: impl FnMut(&str)) -> Result<()> {
     let latest = file_records::table
         .group_by((file_records::user_id, file_records::path))
         .select(diesel::dsl::max(file_records::id))
         .into_boxed()
         .select(sql::<diesel::sql_types::Integer>("max(id)"));
 
-    file_records::table
+    let rows = file_records::table
         .filter(file_records::deleted.eq(false))
         .filter(file_records::id.eq_any(latest))
         .select(file_records::chunk_ids)
-        .load(conn)
+        .load_iter::<String, StreamingMode>(conn)?;
+
+    for row in rows {
+        f(&row?);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "database_sqlite"))]
@@ -130,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn live_chunk_ids_returns_latest_non_deleted_row_per_user_and_path() {
+    fn for_each_live_chunk_ids_visits_latest_non_deleted_row_per_user_and_path() {
         let mut conn = conn();
         insert(&mut conn, 1, "a.cook", false, "old1,old2");
         insert(&mut conn, 1, "a.cook", false, "new1");
@@ -139,7 +152,8 @@ mod tests {
         // Same path, other user: independent history.
         insert(&mut conn, 2, "a.cook", false, "u2");
 
-        let mut live = live_chunk_ids(&mut conn).unwrap();
+        let mut live = Vec::new();
+        for_each_live_chunk_ids(&mut conn, |ids| live.push(ids.to_string())).unwrap();
         live.sort();
         assert_eq!(live, vec!["new1".to_string(), "u2".to_string()]);
     }

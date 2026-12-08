@@ -11,6 +11,7 @@ mod auth;
 pub mod catchers;
 mod chunk_id;
 pub mod chunks;
+pub mod gc;
 pub mod metadata;
 
 pub fn create_server() -> rocket::Rocket<rocket::Build> {

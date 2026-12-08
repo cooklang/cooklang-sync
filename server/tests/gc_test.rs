@@ -1,0 +1,178 @@
+//! Chunk garbage collection against a real sqlite file and upload dir.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use cooklang_sync_server::gc::{collect_garbage, DbConnection, GcOptions};
+use diesel::{Connection, RunQueryDsl};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct Env {
+    conn: DbConnection,
+    upload: tempfile::TempDir,
+    _db: tempfile::TempDir,
+}
+
+fn env() -> Env {
+    let db = tempfile::TempDir::new().unwrap();
+    let url = db.path().join("server.sqlite3");
+    let mut conn = DbConnection::establish(url.to_str().unwrap()).unwrap();
+    diesel::sql_query(
+        "CREATE TABLE file_records (
+           id INTEGER PRIMARY KEY NOT NULL,
+           user_id INTEGER NOT NULL,
+           path VARCHAR NOT NULL,
+           deleted BOOL DEFAULT 0 NOT NULL,
+           chunk_ids VARCHAR NOT NULL)",
+    )
+    .execute(&mut conn)
+    .unwrap();
+    Env {
+        conn,
+        upload: tempfile::TempDir::new().unwrap(),
+        _db: db,
+    }
+}
+
+impl Env {
+    fn record(&mut self, user_id: i32, path: &str, deleted: bool, chunk_ids: &str) {
+        diesel::sql_query(format!(
+            "INSERT INTO file_records (user_id, path, deleted, chunk_ids) \
+             VALUES ({user_id}, '{path}', {}, '{chunk_ids}')",
+            deleted as i32
+        ))
+        .execute(&mut self.conn)
+        .unwrap();
+    }
+
+    /// Writes a file at `rel` under the upload dir, `age` old.
+    fn file_at(&self, rel: &Path, content: &str, age: Duration) -> PathBuf {
+        let path = self.upload.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+        path
+    }
+
+    /// Writes chunk `id` where the server stores it, `age` old.
+    fn chunk(&self, id: &str, age: Duration) -> PathBuf {
+        let rel = if id.len() < 2 {
+            Path::new("null").join(id)
+        } else {
+            Path::new(&id[0..1]).join(&id[1..2]).join(id)
+        };
+        self.file_at(&rel, id, age)
+    }
+
+    fn opts(&self, dry_run: bool) -> GcOptions {
+        GcOptions {
+            upload_dir: self.upload.path().to_path_buf(),
+            min_age: DAY,
+            dry_run,
+        }
+    }
+}
+
+#[test]
+fn deletes_chunks_of_superseded_and_deleted_records_only() {
+    let mut e = env();
+    e.record(1, "a.cook", false, "aaold,shared");
+    e.record(1, "a.cook", false, "aanew,shared");
+    e.record(1, "b.cook", false, "bbgone");
+    e.record(1, "b.cook", true, "");
+    // Superseded for user 1, live for user 2.
+    e.record(1, "c.cook", false, "ccmulti");
+    e.record(1, "c.cook", false, "ccother");
+    e.record(2, "c.cook", false, "ccmulti");
+
+    let old = 2 * DAY;
+    let aaold = e.chunk("aaold", old);
+    let aanew = e.chunk("aanew", old);
+    let shared = e.chunk("shared", old);
+    let bbgone = e.chunk("bbgone", old);
+    let ccmulti = e.chunk("ccmulti", old);
+    let ccother = e.chunk("ccother", old);
+    let short = e.chunk("z", old); // never committed, lives in null/
+
+    let opts = e.opts(false);
+    let report = collect_garbage(&mut e.conn, &opts).unwrap();
+
+    assert_eq!(report.deleted_ids, vec!["aaold", "bbgone", "z"]);
+    assert_eq!(report.deleted, 3);
+    assert_eq!(
+        report.bytes_freed,
+        ("aaold".len() + "bbgone".len() + "z".len()) as u64
+    );
+    assert_eq!(report.scanned, 7);
+    assert_eq!(report.kept_live, 4);
+    assert!(report.errors.is_empty());
+    assert!(!aaold.exists() && !bbgone.exists() && !short.exists());
+    assert!(aanew.exists() && shared.exists() && ccmulti.exists() && ccother.exists());
+}
+
+#[test]
+fn keeps_unreferenced_chunks_younger_than_min_age() {
+    let mut e = env();
+    let fresh = e.chunk("ffresh", Duration::from_secs(60));
+
+    let opts = e.opts(false);
+    let report = collect_garbage(&mut e.conn, &opts).unwrap();
+
+    assert_eq!(report.kept_young, 1);
+    assert_eq!(report.deleted, 0);
+    assert!(fresh.exists());
+}
+
+#[test]
+fn dry_run_reports_but_deletes_nothing() {
+    let mut e = env();
+    e.record(1, "a.cook", false, "aaold");
+    e.record(1, "a.cook", false, "aanew");
+    let aaold = e.chunk("aaold", 2 * DAY);
+    e.chunk("aanew", 2 * DAY);
+
+    let opts = e.opts(true);
+    let report = collect_garbage(&mut e.conn, &opts).unwrap();
+
+    assert_eq!(report.deleted_ids, vec!["aaold"]);
+    assert_eq!(report.bytes_freed, 5);
+    assert!(aaold.exists());
+}
+
+#[test]
+fn leaves_files_that_are_not_chunks_alone() {
+    let mut e = env();
+    let old = 2 * DAY;
+    let files = [
+        e.file_at(Path::new("a/b/xyz"), "misplaced", old), // valid id, wrong dir
+        e.file_at(Path::new("a/b/ab.tmp"), "bad name", old),
+        e.file_at(Path::new("README"), "top level", old),
+        e.file_at(Path::new("a/b/c/abc"), "too deep", old),
+    ];
+
+    let opts = e.opts(false);
+    let report = collect_garbage(&mut e.conn, &opts).unwrap();
+
+    assert_eq!(report.scanned, 0);
+    assert_eq!(report.skipped_unknown, 4);
+    assert_eq!(report.deleted, 0);
+    for f in files {
+        assert!(f.exists(), "{f:?} was deleted");
+    }
+}
+
+#[test]
+fn missing_upload_dir_is_an_error() {
+    let mut e = env();
+    let mut opts = e.opts(false);
+    opts.upload_dir = e.upload.path().join("does-not-exist");
+
+    assert!(collect_garbage(&mut e.conn, &opts).is_err());
+}

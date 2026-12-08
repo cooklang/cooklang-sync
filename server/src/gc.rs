@@ -11,9 +11,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use crate::chunk_id::ChunkId;
+use diesel::Connection;
+
+use crate::chunk_id::{ChunkId, REFERENCE_REFRESH};
 use crate::metadata::db::for_each_live_chunk_ids;
 pub use crate::metadata::db::DbConnection;
 
@@ -261,6 +264,172 @@ fn sweep(
 
     report.deleted_ids.sort();
     Ok(report)
+}
+
+const USAGE: &str = "\
+Usage: gc-chunks [--dry-run] [--min-age-hours N]
+
+Deletes chunk files that no live file record references.
+
+  --dry-run           report what would be deleted, delete nothing
+  --min-age-hours N   keep unreferenced chunks touched in the last N hours
+                      (default 24, at least 2)
+
+Database: databases.metadata.url from Rocket.toml / ROCKET_DATABASES.
+Chunks:   UPLOAD_DIR (default ./upload).";
+
+/// Parses command-line arguments (without the program name).
+pub fn parse_args(args: &[String], upload_dir: PathBuf) -> Result<GcOptions, String> {
+    let mut opts = GcOptions {
+        upload_dir,
+        min_age: DEFAULT_MIN_AGE,
+        dry_run: false,
+    };
+
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dry-run" => opts.dry_run = true,
+            "--min-age-hours" => {
+                let hours: u64 = args
+                    .next()
+                    .ok_or("--min-age-hours needs a value")?
+                    .parse()
+                    .map_err(|_| "--min-age-hours needs a whole number of hours")?;
+                opts.min_age = Duration::from_secs(hours.saturating_mul(3600));
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    // Commits refresh a chunk's mtime only once it is older than
+    // REFERENCE_REFRESH, so a shorter min_age could delete chunks in use.
+    if opts.min_age <= REFERENCE_REFRESH {
+        return Err(format!(
+            "--min-age-hours must be above {}",
+            REFERENCE_REFRESH.as_secs() / 3600
+        ));
+    }
+
+    Ok(opts)
+}
+
+/// Entry point of the `gc-chunks` binary. Exits 0 on success, 1 if the run
+/// failed or any file could not be deleted, 2 on bad arguments.
+pub fn run_cli() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+
+    let upload_dir = PathBuf::from(std::env::var("UPLOAD_DIR").unwrap_or("./upload".into()));
+    let opts = match parse_args(&args, upload_dir) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            eprintln!("{msg}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Never print the URL: it carries the database password.
+    let url: String = match rocket::Config::figment().extract_inner("databases.metadata.url") {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("no database configured (databases.metadata.url): {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut conn = match DbConnection::establish(&url) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("cannot connect to the database: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = match collect_garbage(&mut conn, &opts) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("chunk gc failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let verb = if opts.dry_run {
+        "would delete"
+    } else {
+        "deleted"
+    };
+    for id in &report.deleted_ids {
+        println!("{verb} {id}");
+    }
+    for error in &report.errors {
+        eprintln!("error: {error}");
+    }
+    println!(
+        "{} chunks scanned in {}: {} live, {} touched in the last {}h, {verb} {} ({} bytes); \
+         {} other entries skipped; {} errors",
+        report.scanned,
+        opts.upload_dir.display(),
+        report.kept_live,
+        report.kept_young,
+        opts.min_age.as_secs() / 3600,
+        report.deleted,
+        report.bytes_freed,
+        report.skipped_unknown,
+        report.errors.len(),
+    );
+
+    if report.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_defaults() {
+        let opts = parse_args(&args(&[]), PathBuf::from("/up")).unwrap();
+        assert_eq!(opts.upload_dir, PathBuf::from("/up"));
+        assert_eq!(opts.min_age, DEFAULT_MIN_AGE);
+        assert!(!opts.dry_run);
+    }
+
+    #[test]
+    fn parse_args_flags() {
+        let opts = parse_args(
+            &args(&["--dry-run", "--min-age-hours", "48"]),
+            PathBuf::from("/up"),
+        )
+        .unwrap();
+        assert!(opts.dry_run);
+        assert_eq!(opts.min_age, Duration::from_secs(48 * 3600));
+    }
+
+    #[test]
+    fn parse_args_rejects_junk() {
+        let up = PathBuf::from("/up");
+        assert!(parse_args(&args(&["--min-age-hours"]), up.clone()).is_err());
+        assert!(parse_args(&args(&["--min-age-hours", "x"]), up.clone()).is_err());
+        assert!(parse_args(&args(&["--force"]), up).is_err());
+    }
+
+    #[test]
+    fn parse_args_rejects_min_age_not_above_reference_refresh() {
+        let up = PathBuf::from("/up");
+        assert!(parse_args(&args(&["--min-age-hours", "0"]), up.clone()).is_err());
+        assert!(parse_args(&args(&["--min-age-hours", "1"]), up.clone()).is_err());
+        assert!(parse_args(&args(&["--min-age-hours", "2"]), up).is_ok());
+    }
 }
 
 #[cfg(all(test, feature = "database_sqlite"))]

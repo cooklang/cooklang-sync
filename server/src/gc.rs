@@ -342,8 +342,8 @@ pub fn run_cli() -> ExitCode {
     };
     let mut conn = match DbConnection::establish(&url) {
         Ok(conn) => conn,
-        Err(e) => {
-            eprintln!("cannot connect to the database: {e}");
+        Err(_) => {
+            eprintln!("cannot connect to the database at databases.metadata.url (check the URL and that the database is reachable)");
             return ExitCode::FAILURE;
         }
     };

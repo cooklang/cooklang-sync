@@ -1,3 +1,5 @@
+#![cfg(feature = "database_sqlite")]
+
 //! Chunk garbage collection against a real sqlite file and upload dir.
 
 use std::fs::{self, File};
@@ -138,12 +140,73 @@ fn dry_run_reports_but_deletes_nothing() {
     let aaold = e.chunk("aaold", 2 * DAY);
     e.chunk("aanew", 2 * DAY);
 
-    let opts = e.opts(true);
-    let report = collect_garbage(&mut e.conn, &opts).unwrap();
+    let dry = {
+        let opts = e.opts(true);
+        collect_garbage(&mut e.conn, &opts)
+    }
+    .unwrap();
 
-    assert_eq!(report.deleted_ids, vec!["aaold"]);
-    assert_eq!(report.bytes_freed, 5);
+    assert_eq!(dry.deleted_ids, vec!["aaold"]);
+    assert_eq!(dry.bytes_freed, 5);
     assert!(aaold.exists());
+
+    let real = {
+        let opts = e.opts(false);
+        collect_garbage(&mut e.conn, &opts)
+    }
+    .unwrap();
+
+    assert_eq!(dry, real);
+    assert!(!aaold.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_never_followed_or_deleted() {
+    let mut e = env();
+    let outside = tempfile::TempDir::new().unwrap();
+    let target = outside.path().join("target");
+    fs::write(&target, "outside").unwrap();
+    File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(SystemTime::now() - 2 * DAY)
+        .unwrap();
+
+    let link_dir = e.upload.path().join("a").join("b");
+    fs::create_dir_all(&link_dir).unwrap();
+    let link = link_dir.join("abtarget");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let report = {
+        let opts = e.opts(false);
+        collect_garbage(&mut e.conn, &opts)
+    }
+    .unwrap();
+
+    assert!(fs::symlink_metadata(&link).is_ok());
+    assert!(target.exists());
+    assert_eq!(report.skipped_unknown, 1);
+    assert_eq!(report.deleted, 0);
+}
+
+#[test]
+fn empty_segments_in_chunk_ids_are_ignored() {
+    let mut e = env();
+    e.record(1, "a.cook", false, "aakeep,,bbkeep,");
+    let aakeep = e.chunk("aakeep", 2 * DAY);
+    let bbkeep = e.chunk("bbkeep", 2 * DAY);
+
+    let report = {
+        let opts = e.opts(false);
+        collect_garbage(&mut e.conn, &opts)
+    }
+    .unwrap();
+
+    assert_eq!(report.deleted, 0);
+    assert_eq!(report.kept_live, 2);
+    assert!(aakeep.exists() && bbkeep.exists());
 }
 
 #[test]

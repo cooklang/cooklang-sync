@@ -94,6 +94,15 @@ Algorithm:
 chunks first and commit right after, so for a short window a valid chunk is
 unreferenced.
 
+### Commit refreshes chunk mtime
+
+`ChunkId::is_present`, which the commit path uses to check that referenced
+chunks exist, bumps the mtime of a present chunk that is older than 1 hour
+(`REFERENCE_REFRESH`). `min_age` therefore counts from the last upload or the
+last commit that referenced the chunk, so a commit that re-references an old
+chunk (rename, revert, restore) protects it from a running GC. `min_age` must
+stay well above 1 hour.
+
 The live-set query is added to `server/src/metadata/db.rs` and the
 `DbConnection` type alias is made `pub` so `gc` and the binary can use it.
 
@@ -139,10 +148,11 @@ After releasing the server crate:
 
 ## Residual risks
 
-- A commit that references an old unreferenced chunk between the second
-  live-set load and the deletion of that file. Requires a client to re-commit
-  content matching a chunk that was orphaned for longer than `min_age`, inside
-  a millisecond window; accepted.
+- A commit whose presence check runs between GC's re-stat and unlink of the
+  same chunk (microseconds). The reload alone would not suffice: the delete
+  loop can run for a long time, and re-referenced old chunks were not touched
+  before the mtime refresh; the refresh plus the per-candidate re-stat narrow
+  the race to that gap. Accepted.
 - A client mid-download of a version superseded just before GC gets a failed
   sync once and self-heals on the next loop.
 

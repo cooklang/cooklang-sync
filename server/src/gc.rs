@@ -35,7 +35,9 @@ pub struct GcReport {
     pub kept_live: u64,
     /// Unreferenced chunk files newer than `min_age`.
     pub kept_young: u64,
-    /// Files and directories that are not chunk files; never touched.
+    /// Entries at chunk positions that are not chunk files (non-chunk files,
+    /// symlinks, directories below the walked depth); never touched.
+    /// Non-chunk directories at the top two levels are walked, not counted.
     pub skipped_unknown: u64,
     /// Chunk files deleted (or that would be, in a dry run).
     pub deleted: u64,
@@ -79,6 +81,14 @@ fn live_set(conn: &mut DbConnection) -> Result<HashSet<String>, GcError> {
         );
     })?;
     Ok(live)
+}
+
+/// A file without a readable mtime, or one from the future, counts as young.
+fn is_young(meta: &fs::Metadata, now: SystemTime, min_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_none_or(|age| age < min_age)
 }
 
 struct Candidate {
@@ -150,14 +160,7 @@ impl Scan<'_> {
             return;
         }
 
-        // A file without a readable mtime, or one from the future, is
-        // treated as young.
-        let young = meta
-            .modified()
-            .ok()
-            .and_then(|mtime| self.now.duration_since(mtime).ok())
-            .is_none_or(|age| age < self.min_age);
-        if young {
+        if is_young(meta, self.now, self.min_age) {
             self.report.kept_young += 1;
             return;
         }
@@ -178,30 +181,64 @@ impl Scan<'_> {
 /// than `opts.min_age`. Fails only if the database or the upload dir itself
 /// cannot be read; per-file errors are collected in the report.
 pub fn collect_garbage(conn: &mut DbConnection, opts: &GcOptions) -> Result<GcReport, GcError> {
-    // The first live set is dropped at the end of this block, before the
-    // second one is loaded, so only one is in memory at a time.
-    let (mut report, candidates) = {
-        let live = live_set(conn)?;
-        let mut scan = Scan {
-            root: &opts.upload_dir,
-            live: &live,
-            min_age: opts.min_age,
-            now: SystemTime::now(),
-            report: GcReport::default(),
-            candidates: Vec::new(),
-        };
-        scan.walk(Path::new(""), 0)
-            .map_err(|e| GcError::Io(opts.upload_dir.clone(), e))?;
-        (scan.report, scan.candidates)
-    };
+    let (report, candidates) = scan(conn, opts)?;
+    sweep(conn, opts, report, candidates)
+}
 
+/// Walks the upload dir against the current live set and returns the
+/// deletion candidates. The live set is dropped on return, so only one is in
+/// memory at a time.
+fn scan(conn: &mut DbConnection, opts: &GcOptions) -> Result<(GcReport, Vec<Candidate>), GcError> {
+    let live = live_set(conn)?;
+    let mut scan = Scan {
+        root: &opts.upload_dir,
+        live: &live,
+        min_age: opts.min_age,
+        now: SystemTime::now(),
+        report: GcReport::default(),
+        candidates: Vec::new(),
+    };
+    scan.walk(Path::new(""), 0)
+        .map_err(|e| GcError::Io(opts.upload_dir.clone(), e))?;
+    Ok((scan.report, scan.candidates))
+}
+
+/// Deletes the candidates that are still unreferenced and untouched.
+fn sweep(
+    conn: &mut DbConnection,
+    opts: &GcOptions,
+    mut report: GcReport,
+    candidates: Vec<Candidate>,
+) -> Result<GcReport, GcError> {
     // A commit may have referenced a candidate while the scan ran.
     let live = live_set(conn)?;
 
     for candidate in candidates {
         if live.contains(&candidate.id) {
+            // Counted as live even though it was not at scan time.
             report.kept_live += 1;
             continue;
+        }
+
+        // The delete loop can run long; re-check the file right before
+        // removing it. Commits refresh the mtime of chunks they reference.
+        match fs::symlink_metadata(&candidate.path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    continue;
+                }
+                if is_young(&meta, SystemTime::now(), opts.min_age) {
+                    report.kept_young += 1;
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("{}: {e}", candidate.path.display()));
+                continue;
+            }
         }
 
         if !opts.dry_run {
@@ -224,4 +261,116 @@ pub fn collect_garbage(conn: &mut DbConnection, opts: &GcOptions) -> Result<GcRe
 
     report.deleted_ids.sort();
     Ok(report)
+}
+
+#[cfg(all(test, feature = "database_sqlite"))]
+mod tests {
+    use super::*;
+    use crate::metadata::db::insert_new_record;
+    use crate::metadata::middleware::MIGRATIONS;
+    use crate::metadata::models::NewFileRecord;
+    use diesel::Connection;
+    use diesel_migrations::MigrationHarness;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    struct Env {
+        conn: DbConnection,
+        opts: GcOptions,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    fn env() -> Env {
+        let db = tempfile::TempDir::new().unwrap();
+        let upload = tempfile::TempDir::new().unwrap();
+        let url = db.path().join("server.sqlite3");
+        let mut conn = DbConnection::establish(url.to_str().unwrap()).unwrap();
+        conn.run_pending_migrations(MIGRATIONS).unwrap();
+        let opts = GcOptions {
+            upload_dir: upload.path().to_path_buf(),
+            min_age: DAY,
+            dry_run: false,
+        };
+        Env {
+            conn,
+            opts,
+            _dirs: (db, upload),
+        }
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    /// Writes the old chunk `abchunk` at its location in the upload dir.
+    fn old_chunk(e: &Env) -> PathBuf {
+        let path = e.opts.upload_dir.join("a").join("b").join("abchunk");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "abchunk").unwrap();
+        set_age(&path, 2 * DAY);
+        path
+    }
+
+    #[test]
+    fn sweep_keeps_a_candidate_that_became_live_during_the_scan() {
+        let mut e = env();
+        let path = old_chunk(&e);
+
+        let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
+        assert_eq!(candidates.len(), 1);
+
+        insert_new_record(
+            &mut e.conn,
+            NewFileRecord {
+                user_id: 1,
+                chunk_ids: "abchunk".into(),
+                deleted: false,
+                path: "a.cook".into(),
+            },
+        )
+        .unwrap();
+
+        let report = sweep(&mut e.conn, &e.opts, report, candidates).unwrap();
+        assert!(path.exists());
+        assert!(report.deleted_ids.is_empty());
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.kept_live, 1);
+    }
+
+    #[test]
+    fn sweep_keeps_a_candidate_touched_during_the_scan() {
+        let mut e = env();
+        let path = old_chunk(&e);
+
+        let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
+        assert_eq!(candidates.len(), 1);
+
+        set_age(&path, Duration::ZERO);
+
+        let report = sweep(&mut e.conn, &e.opts, report, candidates).unwrap();
+        assert!(path.exists());
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.kept_young, 1);
+    }
+
+    #[test]
+    fn sweep_ignores_a_candidate_removed_during_the_scan() {
+        let mut e = env();
+        let path = old_chunk(&e);
+
+        let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
+        assert_eq!(candidates.len(), 1);
+
+        fs::remove_file(&path).unwrap();
+
+        let report = sweep(&mut e.conn, &e.opts, report, candidates).unwrap();
+        assert!(report.errors.is_empty());
+        assert_eq!(report.deleted, 0);
+        assert!(report.deleted_ids.is_empty());
+    }
 }

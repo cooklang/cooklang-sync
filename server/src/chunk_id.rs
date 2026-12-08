@@ -29,9 +29,8 @@ impl<'a> ChunkId<'a> {
         is_valid_chunk_id(id).then_some(ChunkId(Cow::Borrowed(id)))
     }
 
-    /// Returns the path to the chunk in `upload/` corresponding to this ID.
-    pub fn file_path(&self) -> PathBuf {
-        let root = env::var("UPLOAD_DIR").unwrap_or(String::from("./upload"));
+    /// Returns the path of this chunk relative to the upload directory.
+    pub fn relative_path(&self) -> PathBuf {
         let id_str = self.id();
 
         // Defense in depth: construction already guarantees this.
@@ -44,7 +43,7 @@ impl<'a> ChunkId<'a> {
         };
 
         // Defense in depth: the relative part must only consist of plain
-        // components so that joining it can never leave `root`.
+        // components so that joining it can never leave the upload dir.
         assert!(
             relative
                 .components()
@@ -52,7 +51,13 @@ impl<'a> ChunkId<'a> {
             "chunk path escapes upload dir"
         );
 
-        Path::new(&root).join(relative)
+        relative
+    }
+
+    /// Returns the path to the chunk in `upload/` corresponding to this ID.
+    pub fn file_path(&self) -> PathBuf {
+        let root = env::var("UPLOAD_DIR").unwrap_or(String::from("./upload"));
+        Path::new(&root).join(self.relative_path())
     }
 
     pub fn id(&self) -> &str {
@@ -131,6 +136,18 @@ mod tests {
         assert!(p.ends_with("a/b/abcdef"));
         let short = ChunkId::parse("z").unwrap();
         assert!(short.file_path().ends_with("null/z"));
+    }
+
+    #[test]
+    fn relative_path_is_independent_of_upload_dir() {
+        assert_eq!(
+            ChunkId::parse("abcdef").unwrap().relative_path(),
+            Path::new("a").join("b").join("abcdef")
+        );
+        assert_eq!(
+            ChunkId::parse("z").unwrap().relative_path(),
+            Path::new("null").join("z")
+        );
     }
 
     #[test]

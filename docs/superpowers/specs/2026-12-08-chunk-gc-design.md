@@ -67,7 +67,8 @@ pub struct GcReport {
     pub skipped_unknown: u64,  // files that are not chunk files
     pub deleted: u64,          // deleted (or would be, in dry-run)
     pub bytes_freed: u64,
-    pub errors: u64,           // per-file I/O errors
+    pub deleted_ids: Vec<String>, // sorted; printed by the CLI
+    pub errors: Vec<String>,      // per-file I/O errors
 }
 
 pub fn collect_garbage(conn: &mut DbConnection, opts: &GcOptions)
@@ -86,7 +87,7 @@ Algorithm:
    scan).
 4. For each candidate absent from the fresh set: unless `dry_run`, remove the
    file; count it in `deleted` / `bytes_freed`, log it at info level. Per-file
-   errors are logged, counted in `errors`, and do not stop the run. A file that
+   errors are recorded in `errors` and do not stop the run. A file that
    is already gone counts as neither deleted nor error.
 
 `min_age` protects uploads whose commit has not landed yet: clients upload
@@ -111,8 +112,8 @@ production wrapper crate can ship an identical binary.
 - Flags: `--dry-run`, `--min-age-hours N` (default 24). Unknown flags print
   usage and exit 2.
 - Establishes a plain diesel connection; does not run migrations.
-- Prints the report. Exit code: 0 on success, 1 if `errors > 0` or the run
-  failed.
+- Prints every deleted id and a summary. Exit code: 0 on success, 1 if any
+  error was recorded or the run failed, 2 on bad arguments.
 
 ### Server hardening: `download_chunks`
 

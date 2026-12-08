@@ -6,6 +6,11 @@ touched in the last `--min-age-hours` (default 24, must be above 1) are kept:
 clients upload chunks before they commit, and commits refresh the mtime of
 chunks they reference.
 
+Deploy and restart the server version that ships `gc-chunks` before scheduling
+it: the GC relies on that server refreshing the mtime of chunks that commits
+reference. It refuses to delete anything if it finds no live records (e.g.
+pointed at the wrong database).
+
     gc-chunks --dry-run          # report only
     gc-chunks                    # delete
     gc-chunks --min-age-hours 72

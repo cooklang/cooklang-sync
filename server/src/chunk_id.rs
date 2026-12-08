@@ -26,16 +26,16 @@ pub struct ChunkId<'a>(Cow<'a, str>);
 pub const REFERENCE_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 /// Bumps the mtime of `path` to now if `meta` says it is older than
-/// [`REFERENCE_REFRESH`]. Failures are logged and ignored: a commit must not
-/// fail because of this.
-pub(crate) fn refresh_mtime(path: &Path, meta: &std::fs::Metadata) {
+/// [`REFERENCE_REFRESH`]. Returns false (and logs) if the refresh was needed
+/// but failed, e.g. because the file vanished or is not owned by this user.
+pub(crate) fn refresh_mtime(path: &Path, meta: &std::fs::Metadata) -> bool {
     let stale = meta
         .modified()
         .ok()
         .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
         .is_some_and(|age| age > REFERENCE_REFRESH);
     if !stale {
-        return;
+        return true;
     }
 
     // Opened for writing without truncation; only the mtime changes.
@@ -45,7 +45,9 @@ pub(crate) fn refresh_mtime(path: &Path, meta: &std::fs::Metadata) {
         .and_then(|f| f.set_modified(SystemTime::now()));
     if let Err(e) = result {
         rocket::warn!("could not refresh mtime of {}: {e}", path.display());
+        return false;
     }
+    true
 }
 
 /// Returns true if `id` is an acceptable chunk id.
@@ -102,7 +104,10 @@ impl<'a> ChunkId<'a> {
     ///
     /// A present chunk that is older than [`REFERENCE_REFRESH`] has its mtime
     /// bumped, because this is called when a commit references the chunk and
-    /// garbage collection treats recently touched chunks as in use.
+    /// garbage collection treats recently touched chunks as in use. A chunk
+    /// whose mtime cannot be refreshed is reported missing, so the client
+    /// re-uploads it (which rewrites it with a fresh mtime); the commit itself
+    /// never fails because of this.
     pub fn is_present(&self) -> bool {
         if self.is_empty() {
             return true;
@@ -110,10 +115,7 @@ impl<'a> ChunkId<'a> {
 
         let path = self.file_path();
         match std::fs::metadata(&path) {
-            Ok(meta) => {
-                refresh_mtime(&path, &meta);
-                true
-            }
+            Ok(meta) => refresh_mtime(&path, &meta),
             Err(_) => false,
         }
     }
@@ -211,7 +213,7 @@ mod tests {
         std::fs::write(&path, "content").unwrap();
         set_age(&path, Duration::from_secs(2 * 60 * 60));
 
-        refresh_mtime(&path, &std::fs::metadata(&path).unwrap());
+        assert!(refresh_mtime(&path, &std::fs::metadata(&path).unwrap()));
 
         let age = SystemTime::now().duration_since(mtime(&path)).unwrap();
         assert!(age < Duration::from_secs(60), "age is {age:?}");
@@ -226,9 +228,21 @@ mod tests {
         set_age(&path, Duration::from_secs(10 * 60));
         let before = mtime(&path);
 
-        refresh_mtime(&path, &std::fs::metadata(&path).unwrap());
+        assert!(refresh_mtime(&path, &std::fs::metadata(&path).unwrap()));
 
         assert_eq!(mtime(&path), before);
+    }
+
+    #[test]
+    fn refresh_mtime_reports_failure_when_file_vanished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk");
+        std::fs::write(&path, "content").unwrap();
+        set_age(&path, Duration::from_secs(2 * 60 * 60));
+        let meta = std::fs::metadata(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(!refresh_mtime(&path, &meta));
     }
 
     #[test]

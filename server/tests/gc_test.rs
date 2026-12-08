@@ -218,13 +218,14 @@ fn leaves_files_that_are_not_chunks_alone() {
         e.file_at(Path::new("a/b/ab.tmp"), "bad name", old),
         e.file_at(Path::new("README"), "top level", old),
         e.file_at(Path::new("a/b/c/abc"), "too deep", old),
+        e.file_at(Path::new("lost+found/abc"), "foreign dir", old),
     ];
 
     let opts = e.opts(false);
     let report = collect_garbage(&mut e.conn, &opts).unwrap();
 
     assert_eq!(report.scanned, 0);
-    assert_eq!(report.skipped_unknown, 4);
+    assert_eq!(report.skipped_unknown, 5);
     assert_eq!(report.deleted, 0);
     for f in files {
         assert!(f.exists(), "{f:?} was deleted");
@@ -238,4 +239,16 @@ fn missing_upload_dir_is_an_error() {
     opts.upload_dir = e.upload.path().join("does-not-exist");
 
     assert!(collect_garbage(&mut e.conn, &opts).is_err());
+}
+
+#[test]
+fn refuses_to_delete_when_no_live_records_exist() {
+    let mut e = env();
+    let old = e.chunk("aaold", 2 * DAY);
+
+    for dry_run in [true, false] {
+        let opts = e.opts(dry_run);
+        assert!(collect_garbage(&mut e.conn, &opts).is_err());
+        assert!(old.exists());
+    }
 }

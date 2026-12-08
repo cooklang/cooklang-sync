@@ -145,6 +145,25 @@ use rocket::form::Form;
 
 use rocket_multipart::{MultipartSection, MultipartStream};
 
+/// A section body that fails on first read. Yielded when a chunk vanishes
+/// mid-download so the response body errors and the connection is aborted:
+/// a response that just ended early would look complete to clients, which
+/// then write truncated files.
+struct VanishedChunk;
+
+impl rocket::tokio::io::AsyncRead for VanishedChunk {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut rocket::tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "chunk vanished during download",
+        )))
+    }
+}
+
 #[derive(FromForm, Debug)]
 struct ChunkIds<'a>(Vec<ChunkId<'a>>);
 
@@ -166,28 +185,32 @@ async fn download_chunks(
     // A chunk can be gone, e.g. garbage-collected after the client listed a
     // record that has since been superseded. Failing the whole batch makes
     // the client retry, and its next list returns the newer record.
-    if let Some((id, _)) = cloned_chunk_ids.iter().find(|(_, path)| !path.exists()) {
-        warn!("download of missing chunk {:?}", id);
-        return Err(Status::NotFound);
+    for (id, path) in &cloned_chunk_ids {
+        if !fs::try_exists(path).await.unwrap_or(false) {
+            warn!("download of missing chunk {:?}", id);
+            return Err(Status::NotFound);
+        }
     }
 
     Ok(MultipartStream::new_random(stream! {
         for (id, file_path) in cloned_chunk_ids {
-            // Removed after the check above: end the response early. The
-            // client cannot assemble the file and retries.
-            let file = match File::open(&file_path).await {
-                Ok(file) => file,
+            // Removed after the check above. Ending the response here would
+            // look complete to the client, so fail the body instead: the
+            // section below errors on read and the connection is aborted.
+            match File::open(&file_path).await {
+                Ok(file) => {
+                    yield MultipartSection::new(file)
+                        .add_header(ContentType::Text)
+                        .add_header(Header::new("X-Chunk-ID", id));
+                }
                 Err(e) => {
                     error!("chunk {:?} vanished during download: {:?}", id, e);
+                    yield MultipartSection::new(VanishedChunk)
+                        .add_header(ContentType::Text)
+                        .add_header(Header::new("X-Chunk-ID", id));
                     break;
                 }
-            };
-
-            let section = MultipartSection::new(file)
-                .add_header(ContentType::Text)
-                .add_header(Header::new("X-Chunk-ID", id));
-
-            yield section
+            }
         }
     }))
 }
@@ -209,4 +232,37 @@ pub fn stage() -> AdHoc {
             ],
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocket::local::asynchronous::Client;
+    use rocket::tokio::io::AsyncReadExt;
+
+    #[rocket::async_test]
+    async fn vanished_chunk_fails_to_read() {
+        let mut buf = Vec::new();
+        let err = VanishedChunk.read_to_end(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[get("/ok")]
+    fn partial() -> MultipartStream<impl Stream<Item = MultipartSection<'static>>> {
+        MultipartStream::new_random(stream! {
+            yield MultipartSection::from_slice(b"good");
+            yield MultipartSection::new(VanishedChunk);
+        })
+    }
+
+    #[rocket::async_test]
+    async fn multipart_body_errors_when_a_section_fails() {
+        let client = Client::tracked(rocket::build().mount("/", routes![partial]))
+            .await
+            .unwrap();
+        let mut response = client.get("/ok").dispatch().await;
+        let mut body = Vec::new();
+        let result = response.read_to_end(&mut body).await;
+        assert!(result.is_err(), "body ended cleanly: {body:?}");
+    }
 }

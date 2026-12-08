@@ -38,9 +38,9 @@ pub struct GcReport {
     pub kept_live: u64,
     /// Unreferenced chunk files newer than `min_age`.
     pub kept_young: u64,
-    /// Entries at chunk positions that are not chunk files (non-chunk files,
-    /// symlinks, directories below the walked depth); never touched.
-    /// Non-chunk directories at the top two levels are walked, not counted.
+    /// Entries that are not chunk files or chunk directories (non-chunk
+    /// files, symlinks, directories chunk ids cannot produce, directories
+    /// below the walked depth); counted and never read or touched.
     pub skipped_unknown: u64,
     /// Chunk files deleted (or that would be, in a dry run).
     pub deleted: u64,
@@ -55,6 +55,7 @@ pub struct GcReport {
 pub enum GcError {
     Db(diesel::result::Error),
     Io(PathBuf, io::Error),
+    EmptyLiveSet,
 }
 
 impl fmt::Display for GcError {
@@ -62,6 +63,10 @@ impl fmt::Display for GcError {
         match self {
             GcError::Db(e) => write!(f, "database error: {e}"),
             GcError::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            GcError::EmptyLiveSet => write!(
+                f,
+                "no live file records found; refusing to delete chunks (wrong database?)"
+            ),
         }
     }
 }
@@ -110,8 +115,9 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    /// Chunks live at `<c0>/<c1>/<id>` or `null/<id>`, so only two
-    /// directory levels are walked.
+    /// Chunks live at `<c0>/<c1>/<id>` or `null/<id>` (ids are ASCII
+    /// alphanumeric), so only two directory levels are walked, and only
+    /// directories with names chunk ids can produce.
     fn walk(&mut self, rel_dir: &Path, depth: usize) -> io::Result<()> {
         for entry in fs::read_dir(self.root.join(rel_dir))? {
             let entry = match entry {
@@ -131,6 +137,17 @@ impl Scan<'_> {
             };
 
             if meta.is_dir() && depth < 2 {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap_or("");
+                let plausible = if depth == 0 {
+                    name.chars().count() == 1 || name == "null"
+                } else {
+                    name.chars().count() == 1 && rel_dir != Path::new("null")
+                };
+                if !plausible {
+                    self.report.skipped_unknown += 1;
+                    continue;
+                }
                 if let Err(e) = self.walk(&rel, depth + 1) {
                     self.error(&rel, e);
                 }
@@ -215,6 +232,9 @@ fn sweep(
 ) -> Result<GcReport, GcError> {
     // A commit may have referenced a candidate while the scan ran.
     let live = live_set(conn)?;
+    if live.is_empty() && !candidates.is_empty() {
+        return Err(GcError::EmptyLiveSet);
+    }
 
     for candidate in candidates {
         if live.contains(&candidate.id) {
@@ -485,6 +505,19 @@ mod tests {
         path
     }
 
+    fn insert_unrelated(e: &mut Env) {
+        insert_new_record(
+            &mut e.conn,
+            NewFileRecord {
+                user_id: 99,
+                chunk_ids: "unrelated".into(),
+                deleted: false,
+                path: "unrelated.cook".into(),
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn sweep_keeps_a_candidate_that_became_live_during_the_scan() {
         let mut e = env();
@@ -514,6 +547,7 @@ mod tests {
     #[test]
     fn sweep_keeps_a_candidate_touched_during_the_scan() {
         let mut e = env();
+        insert_unrelated(&mut e);
         let path = old_chunk(&e);
 
         let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
@@ -530,6 +564,7 @@ mod tests {
     #[test]
     fn sweep_ignores_a_candidate_removed_during_the_scan() {
         let mut e = env();
+        insert_unrelated(&mut e);
         let path = old_chunk(&e);
 
         let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();

@@ -101,7 +101,9 @@ chunks exist, bumps the mtime of a present chunk that is older than 1 hour
 (`REFERENCE_REFRESH`). `min_age` therefore counts from the last upload or the
 last commit that referenced the chunk, so a commit that re-references an old
 chunk (rename, revert, restore) protects it from a running GC. `min_age` must
-stay well above 1 hour.
+stay well above 1 hour. If the refresh fails (file vanished, or not owned by
+the server user), `is_present` reports the chunk missing, so the client
+re-uploads it with a fresh mtime; the commit itself never fails because of it.
 
 The live-set query is added to `server/src/metadata/db.rs` and the
 `DbConnection` type alias is made `pub` so `gc` and the binary can use it.
@@ -120,6 +122,11 @@ production wrapper crate can ship an identical binary.
   `ChunkId::file_path`).
 - Flags: `--dry-run`, `--min-age-hours N` (default 24). Unknown flags print
   usage and exit 2.
+- Refuses to delete (also in a dry run) if the live set is empty while there
+  are candidates, which means a wrong database rather than an empty system.
+- Walks only directories chunk ids can produce: top-level `null` or a single
+  character, and below a single-character directory, a single character.
+  Anything else (e.g. `lost+found`) is counted as unknown and not read.
 - Establishes a plain diesel connection; does not run migrations.
 - Prints every deleted id and a summary. Exit code: 0 on success, 1 if any
   error was recorded or the run failed, 2 on bad arguments.
@@ -133,9 +140,11 @@ run could request a chunk of a now-superseded record.
 - Before streaming, check every requested chunk exists; if any is missing,
   respond `404`. The client treats this as an error and retries on its next
   sync loop, where `/list` returns the newer record.
-- If opening a file still fails inside the stream (race), log and end the
-  stream instead of panicking. The client then fails assembling that file and
-  retries the same way.
+- If opening a file still fails inside the stream (race), log and yield a
+  section whose reader returns an I/O error, then stop. The response body
+  errors and the connection is aborted, so the client gets a transport error
+  and retries. Ending the stream cleanly is not an option: the client would
+  see a valid multipart response with fewer parts and write truncated files.
 
 ### Production rollout (follow-up, cook-md/cook-md)
 
@@ -155,6 +164,16 @@ After releasing the server crate:
   the race to that gap. Accepted.
 - A client mid-download of a version superseded just before GC gets a failed
   sync once and self-heals on the next loop.
+- The GC stat-to-unlink gap versus a concurrent commit's presence check would
+  leave a live record with a missing chunk; clients then get 404 for batches
+  containing it until the file is edited again. Accepted, the window is
+  microseconds.
+
+## Follow-ups
+
+- The client's `Chunker::save` truncates the target file before verifying all
+  chunks are cached. It should check first and write via a temp file plus
+  rename.
 
 ## Testing
 

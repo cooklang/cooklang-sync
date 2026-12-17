@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use diesel::Connection;
-
 use crate::chunk_id::{ChunkId, REFERENCE_REFRESH};
 use crate::metadata::db::for_each_referenced_chunk_ids;
 pub use crate::metadata::db::DbConnection;
@@ -352,20 +350,9 @@ pub fn run_cli() -> ExitCode {
         }
     };
 
-    // Never print the URL: it carries the database password.
-    let url: String = match rocket::Config::figment().extract_inner("databases.metadata.url") {
-        Ok(url) => url,
-        Err(e) => {
-            eprintln!("no database configured (databases.metadata.url): {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut conn = match DbConnection::establish(&url) {
+    let mut conn = match crate::cli::connect() {
         Ok(conn) => conn,
-        Err(_) => {
-            eprintln!("cannot connect to the database at databases.metadata.url (check the URL and that the database is reachable)");
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
 
     let report = match collect_garbage(&mut conn, &opts) {

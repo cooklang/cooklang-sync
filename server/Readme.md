@@ -29,6 +29,25 @@ A wrapper crate ships the same binary with:
         cooklang_sync_server::gc::run_cli()
     }
 
+# Version pruning
+
+`prune-versions --keep N` deletes file records older than the newest `N`
+versions of each file (per user and path). A version is a change of content:
+re-commits of unchanged content count once, and a delete counts as a version.
+The latest record of a file is always kept, because `/metadata/list` returns
+it. `--keep` is required and must be at least 1.
+
+    prune-versions --keep 10 --dry-run   # report only
+    prune-versions --keep 10             # delete
+
+It reads the database like `gc-chunks` and prints a summary. Pruned records
+are gone for good. Their chunks stay until the next `gc-chunks` run, so
+schedule it after `prune-versions`:
+
+    prune-versions --keep 10 && gc-chunks
+
+A wrapper crate ships it with `cooklang_sync_server::prune::run_cli()`.
+
 # TODO
 
 - Error rendering

@@ -103,6 +103,39 @@ pub fn for_each_referenced_chunk_ids(
     Ok(())
 }
 
+/// Calls `f` with every record, ordered by `(user_id, path)` and newest
+/// first within a path (the order of `idx_file_records_user_path_id`). Rows
+/// are streamed, not collected.
+pub fn for_each_record_newest_first_per_path(
+    conn: &mut DbConnection,
+    mut f: impl FnMut(FileRecord),
+) -> Result<()> {
+    let rows = file_records::table
+        .order((
+            file_records::user_id.asc(),
+            file_records::path.asc(),
+            file_records::id.desc(),
+        ))
+        .select(FileRecord::as_select())
+        .load_iter::<FileRecord, StreamingMode>(conn)?;
+
+    for row in rows {
+        f(row?);
+    }
+    Ok(())
+}
+
+/// Deletes the records with the given ids, in batches small enough for any
+/// backend's bind-parameter limit. Returns how many rows were deleted.
+pub fn delete_records(conn: &mut DbConnection, ids: &[i32]) -> Result<usize> {
+    let mut deleted = 0;
+    for batch in ids.chunks(500) {
+        deleted += diesel::delete(file_records::table.filter(file_records::id.eq_any(batch)))
+            .execute(conn)?;
+    }
+    Ok(deleted)
+}
+
 #[cfg(all(test, feature = "database_sqlite"))]
 mod tests {
     use super::*;

@@ -136,12 +136,15 @@ fn prunes_old_versions_then_gc_collects_their_chunks() {
         ]
     );
 
+    // b.cook's delete is not a version, so its last content stays
+    // restorable.
     let report = e.prune(1, false);
-    assert_eq!(report.rows_deleted, 2);
+    assert_eq!(report.rows_deleted, 1);
     assert_eq!(
         e.rows(),
         vec![
             row(4, "a.cook", false, "aa3,shared"),
+            row(5, "b.cook", false, "bb1"),
             row(6, "b.cook", true, ""),
             row(7, "a.cook", false, "aa1"),
         ]
@@ -153,12 +156,12 @@ fn prunes_old_versions_then_gc_collects_their_chunks() {
         dry_run: false,
     };
     let report = collect_garbage(&mut e.conn, &gc).unwrap();
-    assert_eq!(report.deleted_ids, vec!["aa2", "bb1"]);
+    assert_eq!(report.deleted_ids, vec!["aa2"]);
     let [aa1, aa2, aa3, shared, bb1] = &chunks[..] else {
         unreachable!()
     };
-    assert!(aa1.exists() && aa3.exists() && shared.exists());
-    assert!(!aa2.exists() && !bb1.exists());
+    assert!(aa1.exists() && aa3.exists() && shared.exists() && bb1.exists());
+    assert!(!aa2.exists());
 }
 
 #[test]

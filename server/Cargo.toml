@@ -1,12 +1,13 @@
 [package]
 name = "cooklang-sync-server"
-version = "0.3.3"
+version = "0.4.0"
 authors = ["Alexey Dubovskoy <alexey@cooklang.org>"]
 edition = "2021"
 description = "A server library for cooklang-sync"
 license = "MPL-2.0"
 repository = "https://github.com/cooklang/cooklang-sync"
 keywords = ["file-sync", "sync"]
+default-run = "server"
 
 [[bin]]
 path = "src/main.rs"

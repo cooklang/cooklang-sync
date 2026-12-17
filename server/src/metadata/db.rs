@@ -6,10 +6,10 @@ use super::models::*;
 use super::schema::*;
 
 #[cfg(feature = "database_sqlite")]
-type DbConnection = diesel::SqliteConnection;
+pub type DbConnection = diesel::SqliteConnection;
 
 #[cfg(feature = "database_postgres")]
-type DbConnection = diesel::PgConnection;
+pub type DbConnection = diesel::PgConnection;
 
 #[database("metadata")]
 pub(crate) struct Db(DbConnection);
@@ -100,28 +100,69 @@ pub fn list(conn: &mut DbConnection, user_id: i32, jid: i32) -> Result<Vec<FileR
         .load(conn)
 }
 
+/// Row-by-row loading, so a full-table result is never buffered at once.
+/// Diesel's default mode buffers the whole result on Postgres.
+#[cfg(feature = "database_sqlite")]
+type StreamingMode = diesel::connection::DefaultLoadingMode;
+#[cfg(feature = "database_postgres")]
+type StreamingMode = diesel::pg::PgRowByRowLoadingMode;
+
+/// Calls `f` with the `chunk_ids` of every record. Every row is a version
+/// of a file that can be restored, so a chunk is needed while any row
+/// references it. Rows are streamed, not collected.
+pub fn for_each_referenced_chunk_ids(
+    conn: &mut DbConnection,
+    mut f: impl FnMut(&str),
+) -> Result<()> {
+    let rows = file_records::table
+        .select(file_records::chunk_ids)
+        .load_iter::<String, StreamingMode>(conn)?;
+
+    for row in rows {
+        f(&row?);
+    }
+    Ok(())
+}
+
+/// Calls `f` with every record, ordered by `(user_id, path)` and newest
+/// first within a path (the order of `idx_file_records_user_path_id`). Rows
+/// are streamed, not collected.
+pub fn for_each_record_newest_first_per_path(
+    conn: &mut DbConnection,
+    mut f: impl FnMut(FileRecord),
+) -> Result<()> {
+    let rows = file_records::table
+        .order((
+            file_records::user_id.asc(),
+            file_records::path.asc(),
+            file_records::id.desc(),
+        ))
+        .select(FileRecord::as_select())
+        .load_iter::<FileRecord, StreamingMode>(conn)?;
+
+    for row in rows {
+        f(row?);
+    }
+    Ok(())
+}
+
+/// Deletes the records with the given ids, in batches small enough for any
+/// backend's bind-parameter limit. Returns how many rows were deleted.
+pub fn delete_records(conn: &mut DbConnection, ids: &[i32]) -> Result<usize> {
+    let mut deleted = 0;
+    for batch in ids.chunks(500) {
+        deleted += diesel::delete(file_records::table.filter(file_records::id.eq_any(batch)))
+            .execute(conn)?;
+    }
+    Ok(deleted)
+}
+
 #[cfg(all(test, feature = "database_sqlite"))]
-mod history_tests {
+mod tests {
     use super::*;
     use diesel::Connection;
 
-    /// Commits can no longer repeat a record, but rows from before that check
-    /// do, so they are inserted here directly.
-    fn insert(conn: &mut DbConnection, path: &str, deleted: bool, chunk_ids: &str) -> i32 {
-        insert_new_record(
-            conn,
-            NewFileRecord {
-                user_id: 1,
-                path: path.into(),
-                deleted,
-                chunk_ids: chunk_ids.into(),
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn history_leaves_out_repeats_and_keeps_the_first_of_each_run() {
+    fn conn() -> DbConnection {
         let mut conn = DbConnection::establish(":memory:").unwrap();
         diesel::sql_query(
             "CREATE TABLE file_records (
@@ -133,16 +174,51 @@ mod history_tests {
         )
         .execute(&mut conn)
         .unwrap();
+        conn
+    }
 
-        let a = insert(&mut conn, "Soup.cook", false, "a");
-        insert(&mut conn, "Soup.cook", false, "a");
-        insert(&mut conn, "Other.cook", false, "z");
-        insert(&mut conn, "Soup.cook", false, "a");
-        let b = insert(&mut conn, "Soup.cook", false, "b");
-        let a_again = insert(&mut conn, "Soup.cook", false, "a");
-        let deleted = insert(&mut conn, "Soup.cook", true, "");
-        insert(&mut conn, "Soup.cook", true, "");
-        let emptied = insert(&mut conn, "Soup.cook", false, "");
+    fn insert(conn: &mut DbConnection, user_id: i32, path: &str, deleted: bool, chunk_ids: &str) {
+        insert_new_record(
+            conn,
+            NewFileRecord {
+                user_id,
+                path: path.into(),
+                deleted,
+                chunk_ids: chunk_ids.into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn for_each_referenced_chunk_ids_visits_every_row() {
+        let mut conn = conn();
+        insert(&mut conn, 1, "a.cook", false, "old1,old2");
+        insert(&mut conn, 1, "a.cook", false, "new1");
+        insert(&mut conn, 1, "b.cook", false, "gone");
+        insert(&mut conn, 1, "b.cook", true, "");
+        insert(&mut conn, 2, "a.cook", false, "u2");
+
+        let mut seen = Vec::new();
+        for_each_referenced_chunk_ids(&mut conn, |ids| seen.push(ids.to_string())).unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["", "gone", "new1", "old1,old2", "u2"]);
+    }
+
+    #[test]
+    fn history_leaves_out_repeats_and_keeps_the_first_of_each_run() {
+        let mut conn = conn();
+        // Commits can no longer repeat a record, but rows from before that
+        // check do. Ids are given in order, from 1.
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Other.cook", false, "z");
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Soup.cook", false, "b");
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Soup.cook", true, "");
+        insert(&mut conn, 1, "Soup.cook", true, "");
+        insert(&mut conn, 1, "Soup.cook", false, "");
 
         let ids: Vec<i32> = history_for_path(&mut conn, 1, "Soup.cook")
             .unwrap()
@@ -150,6 +226,6 @@ mod history_tests {
             .map(|r| r.id)
             .collect();
 
-        assert_eq!(ids, vec![a, b, a_again, deleted, emptied]);
+        assert_eq!(ids, vec![1, 5, 6, 7, 9]);
     }
 }

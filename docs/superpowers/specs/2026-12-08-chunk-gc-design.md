@@ -144,10 +144,14 @@ mid-response when a chunk is missing. A client that listed just before
 
 After releasing the server crate:
 
-- Add `src/bin/gc-chunks.rs` calling `cooklang_sync_server::gc::run_cli()`.
-- Copy `/output/target/release/gc-chunks` into the image in the Dockerfile.
-- Run `docker compose run --rm sync-server /output/gc-chunks --dry-run` once,
-  review the summary, then add a host cron entry without `--dry-run`.
+- Add `src/bin/gc-chunks.rs` calling `cooklang_sync_server::gc::run_cli()` and
+  `src/bin/prune-versions.rs` calling `cooklang_sync_server::prune::run_cli()`.
+- Copy `/output/target/release/gc-chunks` and
+  `/output/target/release/prune-versions` into the image in the Dockerfile.
+- Deploy and restart the server first (GC relies on its mtime refresh).
+- Run each with `--dry-run` once (`prune-versions --keep N --dry-run`, then
+  `gc-chunks --dry-run`), review the summaries, then add a host cron entry
+  running `prune-versions --keep N && gc-chunks`.
 
 ## Residual risks
 

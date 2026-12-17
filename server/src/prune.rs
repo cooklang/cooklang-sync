@@ -132,8 +132,8 @@ const USAGE: &str = "\
 Usage: prune-versions --keep N [--dry-run]
 
 Deletes file records older than the newest N versions of each file. A version
-is a change of content; re-commits of unchanged content and deletes are not
-counted twice. Run gc-chunks afterwards to delete the chunks they used.
+is a change of content: unchanged re-commits count once, and a delete counts
+as a version. Run gc-chunks afterwards to delete the chunks they used.
 
   --keep N    versions to keep per file, the latest included (at least 1)
   --dry-run   report what would be deleted, delete nothing

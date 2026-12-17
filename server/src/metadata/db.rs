@@ -47,6 +47,27 @@ pub fn latest_for_path(
         .optional()
 }
 
+/// Every version of `path` this user has committed, oldest first, deletes
+/// included. A record that repeats the one before it is left out: older
+/// clients re-committed unchanged files. The first record of such a run is
+/// the one kept, so its id does not change when the file is committed again.
+pub fn history_for_path(
+    conn: &mut DbConnection,
+    user_id: i32,
+    path: &str,
+) -> Result<Vec<FileRecord>> {
+    let mut records = file_records::table
+        .filter(file_records::user_id.eq(user_id))
+        .filter(file_records::path.eq(path))
+        .order(file_records::id.asc())
+        .select(FileRecord::as_select())
+        .load::<FileRecord>(conn)?;
+
+    records.dedup_by(|next, kept| next.chunk_ids == kept.chunk_ids && next.deleted == kept.deleted);
+
+    Ok(records)
+}
+
 pub fn has_files(conn: &mut DbConnection, user_id: i32) -> Result<bool> {
     let subquery = file_records::table
         .filter(file_records::user_id.eq(user_id))
@@ -182,5 +203,29 @@ mod tests {
         for_each_referenced_chunk_ids(&mut conn, |ids| seen.push(ids.to_string())).unwrap();
         seen.sort();
         assert_eq!(seen, vec!["", "gone", "new1", "old1,old2", "u2"]);
+    }
+
+    #[test]
+    fn history_leaves_out_repeats_and_keeps_the_first_of_each_run() {
+        let mut conn = conn();
+        // Commits can no longer repeat a record, but rows from before that
+        // check do. Ids are given in order, from 1.
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Other.cook", false, "z");
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Soup.cook", false, "b");
+        insert(&mut conn, 1, "Soup.cook", false, "a");
+        insert(&mut conn, 1, "Soup.cook", true, "");
+        insert(&mut conn, 1, "Soup.cook", true, "");
+        insert(&mut conn, 1, "Soup.cook", false, "");
+
+        let ids: Vec<i32> = history_for_path(&mut conn, 1, "Soup.cook")
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+
+        assert_eq!(ids, vec![1, 5, 6, 7, 9]);
     }
 }

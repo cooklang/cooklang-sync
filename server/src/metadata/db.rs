@@ -6,10 +6,10 @@ use super::models::*;
 use super::schema::*;
 
 #[cfg(feature = "database_sqlite")]
-type DbConnection = diesel::SqliteConnection;
+pub type DbConnection = diesel::SqliteConnection;
 
 #[cfg(feature = "database_postgres")]
-type DbConnection = diesel::PgConnection;
+pub type DbConnection = diesel::PgConnection;
 
 #[database("metadata")]
 pub(crate) struct Db(DbConnection);
@@ -77,4 +77,110 @@ pub fn list(conn: &mut DbConnection, user_id: i32, jid: i32) -> Result<Vec<FileR
         .filter(file_records::id.eq_any(subquery))
         .select(FileRecord::as_select())
         .load(conn)
+}
+
+/// Row-by-row loading, so a full-table result is never buffered at once.
+/// Diesel's default mode buffers the whole result on Postgres.
+#[cfg(feature = "database_sqlite")]
+type StreamingMode = diesel::connection::DefaultLoadingMode;
+#[cfg(feature = "database_postgres")]
+type StreamingMode = diesel::pg::PgRowByRowLoadingMode;
+
+/// Calls `f` with the `chunk_ids` of every record. Every row is a version
+/// of a file that can be restored, so a chunk is needed while any row
+/// references it. Rows are streamed, not collected.
+pub fn for_each_referenced_chunk_ids(
+    conn: &mut DbConnection,
+    mut f: impl FnMut(&str),
+) -> Result<()> {
+    let rows = file_records::table
+        .select(file_records::chunk_ids)
+        .load_iter::<String, StreamingMode>(conn)?;
+
+    for row in rows {
+        f(&row?);
+    }
+    Ok(())
+}
+
+/// Calls `f` with every record, ordered by `(user_id, path)` and newest
+/// first within a path (the order of `idx_file_records_user_path_id`). Rows
+/// are streamed, not collected.
+pub fn for_each_record_newest_first_per_path(
+    conn: &mut DbConnection,
+    mut f: impl FnMut(FileRecord),
+) -> Result<()> {
+    let rows = file_records::table
+        .order((
+            file_records::user_id.asc(),
+            file_records::path.asc(),
+            file_records::id.desc(),
+        ))
+        .select(FileRecord::as_select())
+        .load_iter::<FileRecord, StreamingMode>(conn)?;
+
+    for row in rows {
+        f(row?);
+    }
+    Ok(())
+}
+
+/// Deletes the records with the given ids, in batches small enough for any
+/// backend's bind-parameter limit. Returns how many rows were deleted.
+pub fn delete_records(conn: &mut DbConnection, ids: &[i32]) -> Result<usize> {
+    let mut deleted = 0;
+    for batch in ids.chunks(500) {
+        deleted += diesel::delete(file_records::table.filter(file_records::id.eq_any(batch)))
+            .execute(conn)?;
+    }
+    Ok(deleted)
+}
+
+#[cfg(all(test, feature = "database_sqlite"))]
+mod tests {
+    use super::*;
+    use diesel::Connection;
+
+    fn conn() -> DbConnection {
+        let mut conn = DbConnection::establish(":memory:").unwrap();
+        diesel::sql_query(
+            "CREATE TABLE file_records (
+               id INTEGER PRIMARY KEY NOT NULL,
+               user_id INTEGER NOT NULL,
+               path VARCHAR NOT NULL,
+               deleted BOOL DEFAULT 0 NOT NULL,
+               chunk_ids VARCHAR NOT NULL)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        conn
+    }
+
+    fn insert(conn: &mut DbConnection, user_id: i32, path: &str, deleted: bool, chunk_ids: &str) {
+        insert_new_record(
+            conn,
+            NewFileRecord {
+                user_id,
+                path: path.into(),
+                deleted,
+                chunk_ids: chunk_ids.into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn for_each_referenced_chunk_ids_visits_every_row() {
+        let mut conn = conn();
+        insert(&mut conn, 1, "a.cook", false, "old1,old2");
+        insert(&mut conn, 1, "a.cook", false, "new1");
+        insert(&mut conn, 1, "b.cook", false, "gone");
+        insert(&mut conn, 1, "b.cook", true, "");
+        insert(&mut conn, 2, "a.cook", false, "u2");
+
+        let mut seen = Vec::new();
+        for_each_referenced_chunk_ids(&mut conn, |ids| seen.push(ids.to_string())).unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["", "gone", "new1", "old1,old2", "u2"]);
+    }
 }

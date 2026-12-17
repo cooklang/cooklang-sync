@@ -1,38 +1,97 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use async_notify::Notify;
+use tokio::sync::watch;
 
-const MAX_POLL_SECONDS: u64 = 120;
+/// Clients drop a request after 60 seconds, and so does nginx by default. A
+/// poll has to end before that: one that nobody listens to any more would
+/// take the next wake-up for itself.
+const MAX_POLL_SECONDS: u64 = 55;
 
+/// How long a device that stopped polling is remembered, so that a change
+/// made while it was downloading or offline ends its next poll at once.
+const FORGET_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// The devices that poll for changes, by user.
 pub(crate) struct ActiveClients {
-    clients: HashMap<String, Arc<Notify>>,
+    users: HashMap<i32, HashMap<String, Device>>,
+}
+
+struct Device {
+    changes: watch::Sender<()>,
+    /// Has seen the changes this device was told about. Polls wait on a copy.
+    told: watch::Receiver<()>,
+    last_poll: Instant,
+}
+
+impl Device {
+    fn new(now: Instant) -> Self {
+        let (changes, told) = watch::channel(());
+        Device {
+            changes,
+            told,
+            last_poll: now,
+        }
+    }
+
+    fn is_polling(&self) -> bool {
+        self.changes.receiver_count() > 1 // `told` is one
+    }
 }
 
 pub(crate) fn init() -> Mutex<ActiveClients> {
     Mutex::new(ActiveClients {
-        clients: HashMap::new(),
+        users: HashMap::new(),
     })
 }
 
 impl ActiveClients {
-    pub(crate) fn register(&mut self, uuid: &str) -> Arc<Notify> {
-        self.clients
+    /// Starts a poll. The receiver changes when there is something the device
+    /// was not told about, which may be the case already. Every poll gets its
+    /// own, so two polls of one device can't take each other's wake-up.
+    pub(crate) fn register(
+        &mut self,
+        user_id: i32,
+        uuid: &str,
+        now: Instant,
+    ) -> watch::Receiver<()> {
+        self.forget_idle(now);
+
+        let device = self
+            .users
+            .entry(user_id)
+            .or_default()
             .entry(uuid.to_string())
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
+            .or_insert_with(|| Device::new(now));
+        device.last_poll = now;
+        device.told.clone()
     }
 
-    pub(crate) fn remove(&mut self, uuid: &str) {
-        self.clients.remove(uuid);
+    /// Records that a poll of this device is returning because of a change.
+    /// The device lists the changes next, so it gets all made until now.
+    pub(crate) fn told(&mut self, user_id: i32, uuid: &str) {
+        if let Some(device) = self.users.get_mut(&user_id).and_then(|d| d.get_mut(uuid)) {
+            device.told.borrow_and_update();
+        }
     }
 
-    pub(crate) fn notify(&self, uuid: &str) {
-        for (client_uuid, notification) in &self.clients {
-            if client_uuid != uuid {
-                notification.notify();
+    /// Wakes the user's devices, except the one that made the change.
+    pub(crate) fn notify(&self, user_id: i32, uuid: &str) {
+        for (device_uuid, device) in self.users.get(&user_id).into_iter().flatten() {
+            if device_uuid != uuid {
+                device.changes.send_replace(());
             }
         }
+    }
+
+    fn forget_idle(&mut self, now: Instant) {
+        self.users.retain(|_, devices| {
+            devices.retain(|_, device| {
+                device.is_polling() || now.duration_since(device.last_poll) < FORGET_AFTER
+            });
+            !devices.is_empty()
+        });
     }
 }
 
@@ -44,47 +103,73 @@ pub(crate) fn clamp_poll_seconds(seconds: u64) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn register_returns_notification() {
-        let mutex = init();
-        let mut clients = mutex.lock().unwrap();
-        let notify = clients.register("abc");
-        assert!(Arc::strong_count(&notify) == 2); // one in map, one returned
+    fn is_woken(poll: &watch::Receiver<()>) -> bool {
+        poll.has_changed().unwrap()
     }
 
     #[test]
-    fn register_same_uuid_returns_same_notify() {
+    fn notify_wakes_every_poll_of_the_users_other_devices() {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
-        let n1 = clients.register("abc");
-        let n2 = clients.register("abc");
-        assert!(Arc::ptr_eq(&n1, &n2));
+        let now = Instant::now();
+        let sender = clients.register(1, "sender", now);
+        let receiver = clients.register(1, "receiver", now);
+        let receiver_again = clients.register(1, "receiver", now);
+
+        clients.notify(1, "sender");
+
+        assert!(!is_woken(&sender));
+        assert!(is_woken(&receiver));
+        assert!(is_woken(&receiver_again));
     }
 
     #[test]
-    fn remove_cleans_up_client() {
+    fn the_same_uuid_under_two_users_is_two_devices() {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
-        clients.register("abc");
-        assert_eq!(clients.clients.len(), 1);
-        clients.remove("abc");
-        assert_eq!(clients.clients.len(), 0);
+        let now = Instant::now();
+        let mine = clients.register(1, "abc", now);
+        let theirs = clients.register(2, "abc", now);
+
+        clients.notify(1, "sender");
+
+        assert!(is_woken(&mine));
+        assert!(!is_woken(&theirs));
     }
 
     #[test]
-    fn notify_skips_sender() {
+    fn a_change_is_kept_until_the_device_is_told() {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
-        let _n1 = clients.register("sender");
-        let _n2 = clients.register("receiver");
-        // Should not panic; sender is excluded
-        clients.notify("sender");
+        let now = Instant::now();
+        drop(clients.register(1, "abc", now));
+
+        clients.notify(1, "sender");
+        assert!(is_woken(&clients.register(1, "abc", now)));
+
+        clients.told(1, "abc");
+        assert!(!is_woken(&clients.register(1, "abc", now)));
     }
 
     #[test]
-    fn clamp_poll_seconds_caps_value() {
-        assert_eq!(clamp_poll_seconds(200), MAX_POLL_SECONDS);
-        assert_eq!(clamp_poll_seconds(60), 60);
+    fn an_idle_device_is_forgotten_but_never_a_polling_one() {
+        let mutex = init();
+        let mut clients = mutex.lock().unwrap();
+        let start = Instant::now();
+        drop(clients.register(1, "idle", start));
+        let polling = clients.register(2, "polling", start);
+
+        clients.register(3, "other", start + FORGET_AFTER);
+
+        assert!(!clients.users.contains_key(&1));
+        clients.notify(2, "sender");
+        assert!(is_woken(&polling));
+    }
+
+    #[test]
+    fn a_poll_ends_before_the_client_gives_up_on_it() {
+        assert_eq!(clamp_poll_seconds(70), 55); // what the client asks for
+        assert_eq!(clamp_poll_seconds(10), 10);
         assert_eq!(clamp_poll_seconds(0), 0);
     }
 }

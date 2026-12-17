@@ -5,7 +5,7 @@ use rocket::serde::json::Json;
 use rocket::{Shutdown, State};
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::auth::user::User;
 use crate::auth::EntitledUser;
@@ -105,7 +105,7 @@ async fn commit(
 
             let id: i32 = db.run(move |conn| insert_new_record(conn, r)).await?;
 
-            clients.lock().unwrap().notify(&uuid);
+            clients.lock().unwrap().notify(user.id, &uuid);
 
             Ok(Json(response::CommitResultStatus::Success(id)))
         }
@@ -148,9 +148,10 @@ async fn history(db: Db, user: EntitledUser, path: String) -> Result<Json<Vec<Fi
     Ok(Json(records))
 }
 
+/// Returns when another device of the user made a change, or after `seconds`.
 #[get("/poll?<seconds>&<uuid>")]
 async fn poll(
-    _user: EntitledUser,
+    user: EntitledUser,
     clients: &State<Mutex<ActiveClients>>,
     uuid: String,
     seconds: u64,
@@ -158,18 +159,18 @@ async fn poll(
 ) -> Result<()> {
     let seconds = notification::clamp_poll_seconds(seconds);
 
-    let notification = clients.lock().unwrap().register(&uuid);
+    let mut changes = clients
+        .lock()
+        .unwrap()
+        .register(user.id, &uuid, Instant::now());
 
-    let timeout = tokio::time::timeout(Duration::from_secs(seconds), notification.notified());
+    tokio::select! {
+        _ = shutdown => {}
+        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        _ = changes.changed() => clients.lock().unwrap().told(user.id, &uuid),
+    }
 
-    let result = tokio::select! {
-        _ = shutdown => Ok(()),
-        _ = timeout => Ok(()),
-    };
-
-    clients.lock().unwrap().remove(&uuid);
-
-    result
+    Ok(())
 }
 
 pub fn stage() -> AdHoc {

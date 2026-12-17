@@ -1,15 +1,16 @@
 # Chunk garbage collection
 
-`gc-chunks` deletes chunk files that no live file record references (the
-latest record per user and path, unless it is a delete). Unreferenced chunks
+`gc-chunks` deletes chunk files that no file record references. Every record
+is a version of a file that can be restored, so superseded and deleted files
+keep their chunks; use `prune-versions` to drop old versions. Unreferenced chunks
 touched in the last `--min-age-hours` (default 24, must be above 1) are kept:
 clients upload chunks before they commit, and commits refresh the mtime of
 chunks they reference.
 
 Deploy and restart the server version that ships `gc-chunks` before scheduling
 it: the GC relies on that server refreshing the mtime of chunks that commits
-reference. It refuses to delete anything if it finds no live records (e.g.
-pointed at the wrong database).
+reference. It refuses to delete anything if no record references any chunk
+(e.g. pointed at the wrong database).
 
     gc-chunks --dry-run          # report only
     gc-chunks                    # delete

@@ -83,40 +83,41 @@ impl Env {
 }
 
 #[test]
-fn deletes_chunks_of_superseded_and_deleted_records_only() {
+fn deletes_only_chunks_no_record_references() {
     let mut e = env();
     e.record(1, "a.cook", false, "aaold,shared");
     e.record(1, "a.cook", false, "aanew,shared");
     e.record(1, "b.cook", false, "bbgone");
     e.record(1, "b.cook", true, "");
-    // Superseded for user 1, live for user 2.
-    e.record(1, "c.cook", false, "ccmulti");
-    e.record(1, "c.cook", false, "ccother");
-    e.record(2, "c.cook", false, "ccmulti");
+    e.record(2, "c.cook", false, "ccother");
 
     let old = 2 * DAY;
-    let aaold = e.chunk("aaold", old);
-    let aanew = e.chunk("aanew", old);
-    let shared = e.chunk("shared", old);
-    let bbgone = e.chunk("bbgone", old);
-    let ccmulti = e.chunk("ccmulti", old);
-    let ccother = e.chunk("ccother", old);
-    let short = e.chunk("z", old); // never committed, lives in null/
+    // Every version stays restorable: superseded and deleted files keep
+    // their chunks.
+    let kept = [
+        e.chunk("aaold", old),
+        e.chunk("aanew", old),
+        e.chunk("shared", old),
+        e.chunk("bbgone", old),
+        e.chunk("ccother", old),
+    ];
+    // Never committed.
+    let orphan = e.chunk("orphan", old);
+    let short = e.chunk("z", old); // lives in null/
 
     let opts = e.opts(false);
     let report = collect_garbage(&mut e.conn, &opts).unwrap();
 
-    assert_eq!(report.deleted_ids, vec!["aaold", "bbgone", "z"]);
-    assert_eq!(report.deleted, 3);
-    assert_eq!(
-        report.bytes_freed,
-        ("aaold".len() + "bbgone".len() + "z".len()) as u64
-    );
+    assert_eq!(report.deleted_ids, vec!["orphan", "z"]);
+    assert_eq!(report.deleted, 2);
+    assert_eq!(report.bytes_freed, ("orphan".len() + "z".len()) as u64);
     assert_eq!(report.scanned, 7);
-    assert_eq!(report.kept_live, 4);
+    assert_eq!(report.kept_referenced, 5);
     assert!(report.errors.is_empty());
-    assert!(!aaold.exists() && !bbgone.exists() && !short.exists());
-    assert!(aanew.exists() && shared.exists() && ccmulti.exists() && ccother.exists());
+    assert!(!orphan.exists() && !short.exists());
+    for f in kept {
+        assert!(f.exists(), "{f:?} was deleted");
+    }
 }
 
 #[test]
@@ -135,7 +136,6 @@ fn keeps_unreferenced_chunks_younger_than_min_age() {
 #[test]
 fn dry_run_reports_but_deletes_nothing() {
     let mut e = env();
-    e.record(1, "a.cook", false, "aaold");
     e.record(1, "a.cook", false, "aanew");
     let aaold = e.chunk("aaold", 2 * DAY);
     e.chunk("aanew", 2 * DAY);
@@ -205,7 +205,7 @@ fn empty_segments_in_chunk_ids_are_ignored() {
     .unwrap();
 
     assert_eq!(report.deleted, 0);
-    assert_eq!(report.kept_live, 2);
+    assert_eq!(report.kept_referenced, 2);
     assert!(aakeep.exists() && bbkeep.exists());
 }
 
@@ -242,7 +242,7 @@ fn missing_upload_dir_is_an_error() {
 }
 
 #[test]
-fn refuses_to_delete_when_no_live_records_exist() {
+fn refuses_to_delete_when_no_record_references_a_chunk() {
     let mut e = env();
     let old = e.chunk("aaold", 2 * DAY);
 

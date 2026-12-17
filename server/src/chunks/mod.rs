@@ -183,8 +183,9 @@ async fn download_chunks(
         .collect();
 
     // A chunk can be gone, e.g. garbage-collected after the client listed a
-    // record that has since been superseded. Failing the whole batch makes
-    // the client retry, and its next list returns the newer record.
+    // record that has since been superseded and pruned by prune-versions.
+    // Failing the whole batch makes the client retry, and its next list
+    // returns the newer record.
     for (id, path) in &cloned_chunk_ids {
         if !fs::try_exists(path).await.unwrap_or(false) {
             warn!("download of missing chunk {:?}", id);

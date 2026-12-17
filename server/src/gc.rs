@@ -1,8 +1,8 @@
 //! Garbage collection of chunk files.
 //!
-//! A chunk is needed only while a live file record references it: the latest
-//! record for its `(user_id, path)` that is not a delete. Everything else in
-//! the upload dir that is a chunk file and older than `min_age` is deleted.
+//! A chunk is needed while any file record references it: every record is a
+//! version of a file that can be restored. Everything else in the upload dir
+//! that is a chunk file and older than `min_age` is deleted.
 //! `min_age` protects uploads whose commit has not landed yet: clients upload
 //! chunks first and commit right after.
 
@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use diesel::Connection;
 
 use crate::chunk_id::{ChunkId, REFERENCE_REFRESH};
-use crate::metadata::db::for_each_live_chunk_ids;
+use crate::metadata::db::for_each_referenced_chunk_ids;
 pub use crate::metadata::db::DbConnection;
 
 /// Chunks younger than this are never deleted by default.
@@ -34,8 +34,8 @@ pub struct GcOptions {
 pub struct GcReport {
     /// Chunk files seen.
     pub scanned: u64,
-    /// Chunk files a live record references.
-    pub kept_live: u64,
+    /// Chunk files a record references.
+    pub kept_referenced: u64,
     /// Unreferenced chunk files newer than `min_age`.
     pub kept_young: u64,
     /// Entries that are not chunk files or chunk directories (non-chunk
@@ -55,7 +55,7 @@ pub struct GcReport {
 pub enum GcError {
     Db(diesel::result::Error),
     Io(PathBuf, io::Error),
-    EmptyLiveSet,
+    NoReferences,
 }
 
 impl fmt::Display for GcError {
@@ -63,9 +63,9 @@ impl fmt::Display for GcError {
         match self {
             GcError::Db(e) => write!(f, "database error: {e}"),
             GcError::Io(path, e) => write!(f, "{}: {e}", path.display()),
-            GcError::EmptyLiveSet => write!(
+            GcError::NoReferences => write!(
                 f,
-                "no live file records found; refusing to delete chunks (wrong database?)"
+                "no file record references any chunk; refusing to delete chunks (wrong database?)"
             ),
         }
     }
@@ -79,16 +79,16 @@ impl From<diesel::result::Error> for GcError {
     }
 }
 
-fn live_set(conn: &mut DbConnection) -> Result<HashSet<String>, GcError> {
-    let mut live = HashSet::new();
-    for_each_live_chunk_ids(conn, |ids| {
-        live.extend(
+fn referenced_set(conn: &mut DbConnection) -> Result<HashSet<String>, GcError> {
+    let mut referenced = HashSet::new();
+    for_each_referenced_chunk_ids(conn, |ids| {
+        referenced.extend(
             ids.split(',')
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
         );
     })?;
-    Ok(live)
+    Ok(referenced)
 }
 
 /// A file without a readable mtime, or one from the future, counts as young.
@@ -107,7 +107,7 @@ struct Candidate {
 
 struct Scan<'a> {
     root: &'a Path,
-    live: &'a HashSet<String>,
+    referenced: &'a HashSet<String>,
     min_age: Duration,
     now: SystemTime,
     report: GcReport,
@@ -175,8 +175,8 @@ impl Scan<'_> {
 
         self.report.scanned += 1;
 
-        if self.live.contains(&id) {
-            self.report.kept_live += 1;
+        if self.referenced.contains(&id) {
+            self.report.kept_referenced += 1;
             return;
         }
 
@@ -197,7 +197,7 @@ impl Scan<'_> {
     }
 }
 
-/// Deletes chunk files that no live record references and that are older
+/// Deletes chunk files that no record references and that are older
 /// than `opts.min_age`. Fails only if the database or the upload dir itself
 /// cannot be read; per-file errors are collected in the report.
 pub fn collect_garbage(conn: &mut DbConnection, opts: &GcOptions) -> Result<GcReport, GcError> {
@@ -205,14 +205,14 @@ pub fn collect_garbage(conn: &mut DbConnection, opts: &GcOptions) -> Result<GcRe
     sweep(conn, opts, report, candidates)
 }
 
-/// Walks the upload dir against the current live set and returns the
-/// deletion candidates. The live set is dropped on return, so only one is in
+/// Walks the upload dir against the current referenced set and returns the
+/// deletion candidates. The set is dropped on return, so only one is in
 /// memory at a time.
 fn scan(conn: &mut DbConnection, opts: &GcOptions) -> Result<(GcReport, Vec<Candidate>), GcError> {
-    let live = live_set(conn)?;
+    let referenced = referenced_set(conn)?;
     let mut scan = Scan {
         root: &opts.upload_dir,
-        live: &live,
+        referenced: &referenced,
         min_age: opts.min_age,
         now: SystemTime::now(),
         report: GcReport::default(),
@@ -231,15 +231,15 @@ fn sweep(
     candidates: Vec<Candidate>,
 ) -> Result<GcReport, GcError> {
     // A commit may have referenced a candidate while the scan ran.
-    let live = live_set(conn)?;
-    if live.is_empty() && !candidates.is_empty() {
-        return Err(GcError::EmptyLiveSet);
+    let referenced = referenced_set(conn)?;
+    if referenced.is_empty() && !candidates.is_empty() {
+        return Err(GcError::NoReferences);
     }
 
     for candidate in candidates {
-        if live.contains(&candidate.id) {
-            // Counted as live even though it was not at scan time.
-            report.kept_live += 1;
+        if referenced.contains(&candidate.id) {
+            // Counted as referenced even though it was not at scan time.
+            report.kept_referenced += 1;
             continue;
         }
 
@@ -289,7 +289,7 @@ fn sweep(
 const USAGE: &str = "\
 Usage: gc-chunks [--dry-run] [--min-age-hours N]
 
-Deletes chunk files that no live file record references.
+Deletes chunk files that no file record references.
 
   --dry-run           report what would be deleted, delete nothing
   --min-age-hours N   keep unreferenced chunks touched in the last N hours
@@ -388,11 +388,11 @@ pub fn run_cli() -> ExitCode {
         eprintln!("error: {error}");
     }
     println!(
-        "{} chunks scanned in {}: {} live, {} touched in the last {}h, {verb} {} ({} bytes); \
+        "{} chunks scanned in {}: {} referenced, {} touched in the last {}h, {verb} {} ({} bytes); \
          {} other entries skipped; {} errors",
         report.scanned,
         opts.upload_dir.display(),
-        report.kept_live,
+        report.kept_referenced,
         report.kept_young,
         opts.min_age.as_secs() / 3600,
         report.deleted,
@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_keeps_a_candidate_that_became_live_during_the_scan() {
+    fn sweep_keeps_a_candidate_referenced_during_the_scan() {
         let mut e = env();
         let path = old_chunk(&e);
 
@@ -541,7 +541,7 @@ mod tests {
         assert!(path.exists());
         assert!(report.deleted_ids.is_empty());
         assert_eq!(report.deleted, 0);
-        assert_eq!(report.kept_live, 1);
+        assert_eq!(report.kept_referenced, 1);
     }
 
     #[test]

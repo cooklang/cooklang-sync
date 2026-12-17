@@ -86,20 +86,14 @@ type StreamingMode = diesel::connection::DefaultLoadingMode;
 #[cfg(feature = "database_postgres")]
 type StreamingMode = diesel::pg::PgRowByRowLoadingMode;
 
-/// Calls `f` with the `chunk_ids` of every live record: the latest record
-/// for each `(user_id, path)`, unless that record is a delete. Chunks
-/// referenced only by older records are never served again (`list` returns
-/// latest only). Rows are streamed, not collected.
-pub fn for_each_live_chunk_ids(conn: &mut DbConnection, mut f: impl FnMut(&str)) -> Result<()> {
-    let latest = file_records::table
-        .group_by((file_records::user_id, file_records::path))
-        .select(diesel::dsl::max(file_records::id))
-        .into_boxed()
-        .select(sql::<diesel::sql_types::Integer>("max(id)"));
-
+/// Calls `f` with the `chunk_ids` of every record. Every row is a version
+/// of a file that can be restored, so a chunk is needed while any row
+/// references it. Rows are streamed, not collected.
+pub fn for_each_referenced_chunk_ids(
+    conn: &mut DbConnection,
+    mut f: impl FnMut(&str),
+) -> Result<()> {
     let rows = file_records::table
-        .filter(file_records::deleted.eq(false))
-        .filter(file_records::id.eq_any(latest))
         .select(file_records::chunk_ids)
         .load_iter::<String, StreamingMode>(conn)?;
 
@@ -143,18 +137,17 @@ mod tests {
     }
 
     #[test]
-    fn for_each_live_chunk_ids_visits_latest_non_deleted_row_per_user_and_path() {
+    fn for_each_referenced_chunk_ids_visits_every_row() {
         let mut conn = conn();
         insert(&mut conn, 1, "a.cook", false, "old1,old2");
         insert(&mut conn, 1, "a.cook", false, "new1");
         insert(&mut conn, 1, "b.cook", false, "gone");
         insert(&mut conn, 1, "b.cook", true, "");
-        // Same path, other user: independent history.
         insert(&mut conn, 2, "a.cook", false, "u2");
 
-        let mut live = Vec::new();
-        for_each_live_chunk_ids(&mut conn, |ids| live.push(ids.to_string())).unwrap();
-        live.sort();
-        assert_eq!(live, vec!["new1".to_string(), "u2".to_string()]);
+        let mut seen = Vec::new();
+        for_each_referenced_chunk_ids(&mut conn, |ids| seen.push(ids.to_string())).unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["", "gone", "new1", "old1,old2", "u2"]);
     }
 }

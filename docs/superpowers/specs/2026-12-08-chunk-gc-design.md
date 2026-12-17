@@ -5,19 +5,17 @@
 The server stores chunks under `UPLOAD_DIR/<c0>/<c1>/<id>` (or `null/<id>`
 for ids shorter than two characters, see `ChunkId::file_path` in
 `server/src/chunk_id.rs`) and never deletes them. `file_records` is
-append-only: every commit inserts a row, and `/metadata/list` only returns the
-latest row per `(user_id, path)`. Chunks that belong only to superseded
-versions, to deleted files, or to uploads that were never committed stay on
-disk forever.
+append-only: every commit inserts a row, and every row is a version of a file
+that we want people to be able to open and restore. Chunks of uploads that
+were never committed stay on disk forever.
 
 We want a job that can be run periodically (cron) to delete chunk files that
 the database no longer needs.
 
 ## Goals
 
-- Delete chunk files not referenced by any **live** record: the latest row per
-  `(user_id, path)` with `deleted = false`.
-- Never delete a chunk a live record references, including when a commit lands
+- Delete chunk files that no row in `file_records` references.
+- Never delete a chunk a record references, including when a commit lands
   while the job runs.
 - Be safe to run on production: dry-run mode, a printed summary, no touching of
   files that are not chunks.
@@ -25,24 +23,20 @@ the database no longer needs.
 
 ## Non-goals
 
-- Pruning old `file_records` rows.
+- Pruning old `file_records` rows: that is `prune-versions`, a separate job
+  (see `2026-12-17-prune-versions-design.md`), whose removed rows this GC then
+  collects.
 - Removing empty directories under `UPLOAD_DIR`.
 - Running GC inside the Rocket server process.
 - Per-user accounting or quotas.
 
 ## Definitions
 
-- **Live set:** the union of chunk ids (split on `,`, empty strings dropped)
-  across rows returned by
-
-  ```sql
-  SELECT chunk_ids FROM file_records
-  WHERE deleted = false
-    AND id IN (SELECT max(id) FROM file_records GROUP BY user_id, path)
-  ```
-
-  Chunks are content-addressed and shared across users and paths, so the set
-  is global.
+- **Referenced set:** the union of chunk ids (split on `,`, empty strings
+  dropped) across all rows, `SELECT chunk_ids FROM file_records`. Superseded
+  rows and rows from before a file was deleted are versions people can
+  restore, so they count. Chunks are content-addressed and shared across users
+  and paths, so the set is global.
 - **Chunk file:** a regular file whose name passes `is_valid_chunk_id`, is
   non-empty, and whose location equals `ChunkId::parse(name).file_path()`
   relative to `UPLOAD_DIR`. Anything else is an *unknown* file and is never
@@ -62,7 +56,7 @@ pub struct GcOptions {
 #[derive(Default, Debug)]
 pub struct GcReport {
     pub scanned: u64,          // chunk files seen
-    pub kept_live: u64,        // referenced by the live set
+    pub kept_referenced: u64,  // referenced by a record
     pub kept_young: u64,       // unreferenced but newer than min_age
     pub skipped_unknown: u64,  // files that are not chunk files
     pub deleted: u64,          // deleted (or would be, in dry-run)
@@ -79,11 +73,11 @@ pub fn run_cli() -> std::process::ExitCode;
 
 Algorithm:
 
-1. Load the live set.
+1. Load the referenced set.
 2. Walk `upload_dir` (two directory levels plus `null/`). For each chunk file:
-   in live set → `kept_live`; mtime newer than `now - min_age` → `kept_young`;
+   in referenced set → `kept_referenced`; mtime newer than `now - min_age` → `kept_young`;
    otherwise it becomes a deletion candidate.
-3. Reload the live set (a commit may have referenced a candidate during the
+3. Reload the referenced set (a commit may have referenced a candidate during the
    scan).
 4. For each candidate absent from the fresh set: unless `dry_run`, remove the
    file; count it in `deleted` / `bytes_freed`, log it at info level. Per-file
@@ -105,7 +99,7 @@ stay well above 1 hour. If the refresh fails (file vanished, or not owned by
 the server user), `is_present` reports the chunk missing, so the client
 re-uploads it with a fresh mtime; the commit itself never fails because of it.
 
-The live-set query is added to `server/src/metadata/db.rs` and the
+The referenced-set query is added to `server/src/metadata/db.rs` and the
 `DbConnection` type alias is made `pub` so `gc` and the binary can use it.
 
 ### Binary: `gc-chunks` (`server/src/bin/gc_chunks.rs`)
@@ -122,7 +116,7 @@ production wrapper crate can ship an identical binary.
   `ChunkId::file_path`).
 - Flags: `--dry-run`, `--min-age-hours N` (default 24). Unknown flags print
   usage and exit 2.
-- Refuses to delete (also in a dry run) if the live set is empty while there
+- Refuses to delete (also in a dry run) if the referenced set is empty while there
   are candidates, which means a wrong database rather than an empty system.
 - Walks only directories chunk ids can produce: top-level `null` or a single
   character, and below a single-character directory, a single character.
@@ -134,8 +128,8 @@ production wrapper crate can ship an identical binary.
 ### Server hardening: `download_chunks`
 
 Today the stream calls `File::open(..).expect("file present")`, which panics
-mid-response when a chunk is missing. A client that listed just before a GC
-run could request a chunk of a now-superseded record.
+mid-response when a chunk is missing. A client that listed just before
+`prune-versions` and a GC run could request a chunk of a now-pruned record.
 
 - Before streaming, check every requested chunk exists; if any is missing,
   respond `404`. The client treats this as an error and retries on its next
@@ -162,10 +156,10 @@ After releasing the server crate:
   loop can run for a long time, and re-referenced old chunks were not touched
   before the mtime refresh; the refresh plus the per-candidate re-stat narrow
   the race to that gap. Accepted.
-- A client mid-download of a version superseded just before GC gets a failed
-  sync once and self-heals on the next loop.
+- A client mid-download of a version pruned just before GC gets a failed sync
+  once and self-heals on the next loop.
 - The GC stat-to-unlink gap versus a concurrent commit's presence check would
-  leave a live record with a missing chunk; clients then get 404 for batches
+  leave a record with a missing chunk; clients then get 404 for batches
   containing it until the file is edited again. Accepted, the window is
   microseconds.
 
@@ -181,12 +175,9 @@ Integration tests in `server/tests/gc_test.rs` against SQLite with a temp
 upload dir and a temp DB (migrations applied in the test). Old mtimes set via
 `File::set_modified`.
 
-- Live chunk is kept.
-- Chunk only in a superseded row is deleted.
-- Chunk of a file whose latest row is `deleted = true` is deleted.
+- Chunks of latest, superseded and deleted-file rows are kept.
+- Chunk no row references is deleted, in `<c0>/<c1>/` and in `null/`.
 - Unreferenced chunk newer than `min_age` is kept.
-- Chunk shared between a live row and a superseded row is kept.
-- Chunk superseded for one user but live for another user is kept.
 - `dry_run` deletes nothing but reports the same counts.
 - Unknown files (bad name, wrong location) are left alone.
 - Report counts and `bytes_freed` match.

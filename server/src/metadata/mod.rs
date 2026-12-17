@@ -20,7 +20,10 @@ mod response;
 mod schema;
 
 use client_version::ClientVersion;
-use db::{has_files as db_has_files, insert_new_record, latest_for_path, list as db_list, Db};
+use db::{
+    has_files as db_has_files, history_for_path, insert_new_record, latest_for_path,
+    list as db_list, Db,
+};
 use models::{FileRecord, NewFileRecord};
 
 use notification::ActiveClients;
@@ -134,6 +137,17 @@ async fn list(db: Db, user: EntitledUser, jid: i32) -> Result<Json<Vec<FileRecor
     Ok(Json(records))
 }
 
+/// The versions of one file, oldest first. `list` has only the newest record
+/// for each path.
+#[get("/history?<path>")]
+async fn history(db: Db, user: EntitledUser, path: String) -> Result<Json<Vec<FileRecord>>> {
+    let records = db
+        .run(move |conn| history_for_path(conn, user.id, &path))
+        .await?;
+
+    Ok(Json(records))
+}
+
 #[get("/poll?<seconds>&<uuid>")]
 async fn poll(
     _user: EntitledUser,
@@ -168,7 +182,7 @@ pub fn stage() -> AdHoc {
                 "Diesel Migrations",
                 middleware::run_migrations,
             ))
-            .mount("/metadata", routes![commit, has_files, list, poll])
+            .mount("/metadata", routes![commit, has_files, history, list, poll])
             .manage(clients)
     })
 }

@@ -4,10 +4,13 @@
 //! `keep` versions of each `(user_id, path)` and deletes the rows of older
 //! ones; `gc-chunks` then collects the chunks no row references any more.
 //!
-//! A version is a run of consecutive rows with the same content (`deleted`
-//! and `chunk_ids`): older clients re-committed unchanged files, so rows are
-//! not versions. A delete is a version too. The latest row of a path is
-//! always in the newest version, so it is never deleted (`list` needs it).
+//! Versions are counted the way cook.md's history page shows them: a version
+//! is a change of content. Deletes and emptied files are not versions, and a
+//! row that repeats the content before it (skipping deletes and emptied
+//! files) is the same version: older clients re-committed unchanged files.
+//! Once a file has more than `keep` versions, the row that starts the next
+//! older one and every row older than it are deleted. The latest row of a
+//! path is never deleted (`list` needs it).
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -58,11 +61,22 @@ impl From<diesel::result::Error> for PruneError {
 struct Planner {
     keep: u32,
     current: Option<(i32, String)>,
-    content: (bool, String),
+    /// `chunk_ids` of the oldest version counted so far in this file.
+    content: Option<String>,
     versions: u32,
-    pruned_current: bool,
+    /// Set once the file's versions exceed `keep`: this row and every older
+    /// one are deleted.
+    cut: bool,
     report: PruneReport,
     doomed: Vec<i32>,
+}
+
+/// The content of a row, or None for a delete or an emptied file. Matches
+/// cook.md's history page (`RecipeHistory`), which splits on `,` and so
+/// ignores trailing separators.
+fn content(row: &FileRecord) -> Option<&str> {
+    let ids = row.chunk_ids.trim_end_matches(',');
+    (!row.deleted && !ids.is_empty()).then_some(ids)
 }
 
 impl Planner {
@@ -70,9 +84,9 @@ impl Planner {
         Planner {
             keep: keep.get(),
             current: None,
-            content: (false, String::new()),
+            content: None,
             versions: 0,
-            pruned_current: false,
+            cut: false,
             report: PruneReport::default(),
             doomed: Vec::new(),
         }
@@ -88,26 +102,31 @@ impl Planner {
 
         if !same_file {
             self.report.files += 1;
-            self.current = Some((row.user_id, row.path));
-            self.content = (row.deleted, row.chunk_ids);
-            self.versions = 1;
-            self.pruned_current = false;
-            return;
+            self.current = Some((row.user_id, row.path.clone()));
+            self.content = None;
+            self.versions = 0;
+            self.cut = false;
         }
 
-        if self.content.0 != row.deleted || self.content.1 != row.chunk_ids {
-            self.content = (row.deleted, row.chunk_ids);
-            self.versions = self.versions.saturating_add(1);
-        }
-
-        if self.versions > self.keep {
-            if !self.pruned_current {
-                self.pruned_current = true;
-                self.report.files_pruned += 1;
+        if !self.cut {
+            let Some(ids) = content(&row) else {
+                // Deletes and emptied files are not versions.
+                return;
+            };
+            if self.content.as_deref() == Some(ids) {
+                return;
             }
-            self.report.rows_deleted += 1;
-            self.doomed.push(row.id);
+            self.versions += 1;
+            if self.versions <= self.keep {
+                self.content = Some(ids.to_owned());
+                return;
+            }
+            self.cut = true;
+            self.report.files_pruned += 1;
         }
+
+        self.report.rows_deleted += 1;
+        self.doomed.push(row.id);
     }
 }
 
@@ -132,8 +151,9 @@ const USAGE: &str = "\
 Usage: prune-versions --keep N [--dry-run]
 
 Deletes file records older than the newest N versions of each file. A version
-is a change of content: unchanged re-commits count once, and a delete counts
-as a version. Run gc-chunks afterwards to delete the chunks they used.
+is a change of content, as cook.md's history page shows it: unchanged
+re-commits count once, and deletes and emptied files do not count. Run
+gc-chunks afterwards to delete the chunks they used.
 
   --keep N    versions to keep per file, the latest included (at least 1)
   --dry-run   report what would be deleted, delete nothing
@@ -298,26 +318,69 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_is_a_version_and_the_latest_row_is_kept() {
+    fn deletes_and_emptied_files_are_not_versions() {
+        // Editors that save by truncating or replacing a file leave an empty
+        // commit or a delete between edits.
+        let (doomed, _) = plan(
+            2,
+            vec![
+                rec(1, 1, "a", false, "c1"),
+                rec(2, 1, "a", false, ""),
+                rec(3, 1, "a", false, "c2"),
+                rec(4, 1, "a", true, ""),
+                rec(5, 1, "a", false, "c3"),
+                rec(6, 1, "a", false, ""),
+            ],
+        );
+        assert_eq!(doomed, vec![1]);
+    }
+
+    #[test]
+    fn content_repeated_across_a_delete_is_one_version() {
         let (doomed, _) = plan(
             2,
             vec![
                 rec(1, 1, "a", false, "c1"),
                 rec(2, 1, "a", false, "c2"),
                 rec(3, 1, "a", true, ""),
+                rec(4, 1, "a", false, "c2,"),
+                rec(5, 1, "a", false, "c3"),
             ],
         );
         assert_eq!(doomed, vec![1]);
+    }
 
-        let (doomed, _) = plan(
+    #[test]
+    fn the_latest_row_is_kept_even_when_it_is_a_delete() {
+        let (doomed, report) = plan(
             1,
             vec![
                 rec(1, 1, "a", false, "c1"),
-                rec(2, 1, "a", true, ""),
+                rec(2, 1, "a", false, "c2"),
                 rec(3, 1, "a", true, ""),
+                rec(4, 1, "a", true, ""),
             ],
         );
         assert_eq!(doomed, vec![1]);
+        assert_eq!(report.files_pruned, 1);
+
+        // Only deletes: nothing to count, nothing deleted.
+        let (doomed, _) = plan(1, vec![rec(1, 1, "a", true, ""), rec(2, 1, "a", true, "")]);
+        assert!(doomed.is_empty());
+    }
+
+    #[test]
+    fn rows_older_than_the_cut_go_whatever_they_hold() {
+        let (doomed, _) = plan(
+            1,
+            vec![
+                rec(1, 1, "a", true, ""),
+                rec(2, 1, "a", false, "c1"),
+                rec(3, 1, "a", false, ""),
+                rec(4, 1, "a", false, "c2"),
+            ],
+        );
+        assert_eq!(doomed, vec![1, 2]);
     }
 
     #[test]

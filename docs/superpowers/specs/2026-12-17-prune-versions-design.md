@@ -9,14 +9,21 @@ want to cap history at the newest N versions per file.
 
 ## Rules
 
-- A **version** is a run of consecutive rows for one `(user_id, path)` with
-  the same `deleted` and `chunk_ids`. Older clients re-committed unchanged
-  files, so rows are not versions. A revert to earlier content is a new
-  version.
-- A delete is a version: it uses one of the N slots.
-- Keep the newest `N` versions of each `(user_id, path)`; delete every row of
-  older versions. The latest row is always in the newest version, so it is
-  never deleted (`/metadata/list` depends on it).
+- Versions are counted the way cook.md's history page (`RecipeHistory`)
+  shows them. A **version** is a change of content: deletes and emptied files
+  (no chunk ids) are not versions, and a row whose `chunk_ids` equal the
+  version before it, skipping deletes and emptied files, belongs to that
+  version. Older clients re-committed unchanged files, and some editors save
+  by truncating or replacing a file, which leaves an empty commit or a delete
+  between edits. A revert to earlier content is a new version.
+- Walking a file newest first, the row that starts version `N + 1` and every
+  older row are deleted, whatever they hold. Deletes and emptied files newer
+  than that row are kept.
+- The latest row is never deleted (`/metadata/list` depends on it), and
+  neither is the latest content, even when the file was deleted since.
+- Revised 2026-12-17: the first version counted a delete as a version and an
+  emptied file as content, so a file saved through empty commits or deletes
+  kept far fewer versions than the history page showed (14 shown became 4).
 - `N` is given with `--keep N` and is required (N >= 1); there is no default.
 
 ## Design

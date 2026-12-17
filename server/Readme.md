@@ -32,10 +32,12 @@ A wrapper crate ships the same binary with:
 # Version pruning
 
 `prune-versions --keep N` deletes file records older than the newest `N`
-versions of each file (per user and path). A version is a change of content:
-re-commits of unchanged content count once, and a delete counts as a version.
-The latest record of a file is always kept, because `/metadata/list` returns
-it. `--keep` is required and must be at least 1.
+versions of each file (per user and path). Versions are counted the way
+cook.md's history page shows them: a version is a change of content,
+re-commits of unchanged content count once, and deletes and emptied files do
+not count. The latest record of a file is always kept, because
+`/metadata/list` returns it, and so is its latest content, even if the file
+was deleted since. `--keep` is required and must be at least 1.
 
     prune-versions --keep 10 --dry-run   # report only
     prune-versions --keep 10             # delete

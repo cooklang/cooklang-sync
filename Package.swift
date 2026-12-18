@@ -18,8 +18,8 @@ if useLocalXCFramework {
 } else {
     targets.append(.binaryTarget(
         name: "CooklangSyncFFI",
-        url: "https://github.com/cooklang/cooklang-sync/releases/download/v0.6.3/CooklangSyncFFI.xcframework.zip",
-        checksum: "5ae30deca39afc8826ceb625befd214532ca7a1741bedb20127b26c31bfb2da4"))
+        url: "https://github.com/cooklang/cooklang-sync/releases/download/v0.7.0/CooklangSyncFFI.xcframework.zip",
+        checksum: "7f7090cdbed0f040df10ca8e56f4f81383a3cfd84c03c9d6ae19538af818efb4"))
 }
 
 let package = Package(

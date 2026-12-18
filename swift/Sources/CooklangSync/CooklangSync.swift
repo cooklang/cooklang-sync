@@ -46,6 +46,13 @@ fileprivate extension ForeignBytes {
             data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
         )
     }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
 }
 
 // Converter for `&[u8]` / `[ByRef] bytes` arguments.
@@ -84,6 +91,21 @@ fileprivate enum FfiConverterByRefBytes: FfiConverter {
 
     static func write(_ value: Data, into buf: inout [UInt8]) {
         fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
     }
 }
 
@@ -704,7 +726,7 @@ public func FfiConverterTypeSyncContext_lift(_ handle: UInt64) throws -> SyncCon
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncContext_lower(_ value: SyncContext) -> UInt64 {
+@Sendable public func FfiConverterTypeSyncContext_lower(_ value: SyncContext) -> UInt64 {
     return FfiConverterTypeSyncContext.lower(value)
 }
 
@@ -836,7 +858,9 @@ fileprivate struct UniffiCallbackInterfaceSyncStatusListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let status = status
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeSyncStatusListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -861,7 +885,9 @@ fileprivate struct UniffiCallbackInterfaceSyncStatusListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let message = message
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeSyncStatusListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -950,7 +976,7 @@ public func FfiConverterTypeSyncStatusListener_lift(_ handle: UInt64) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncStatusListener_lower(_ value: SyncStatusListener) -> UInt64 {
+@Sendable public func FfiConverterTypeSyncStatusListener_lower(_ value: SyncStatusListener) -> UInt64 {
     return FfiConverterTypeSyncStatusListener.lower(value)
 }
 
@@ -1155,7 +1181,7 @@ public func FfiConverterTypeSyncError_lift(_ buf: RustBuffer) throws -> SyncErro
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncError_lower(_ value: SyncError) -> RustBuffer {
+@Sendable public func FfiConverterTypeSyncError_lower(_ value: SyncError) -> RustBuffer {
     return FfiConverterTypeSyncError.lower(value)
 }
 
@@ -1272,7 +1298,7 @@ public func FfiConverterTypeSyncStatus_lift(_ buf: RustBuffer) throws -> SyncSta
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncStatus_lower(_ value: SyncStatus) -> RustBuffer {
+@Sendable public func FfiConverterTypeSyncStatus_lower(_ value: SyncStatus) -> RustBuffer {
     return FfiConverterTypeSyncStatus.lower(value)
 }
 
@@ -1373,37 +1399,37 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_cooklang_sync_client_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_func_run() != 46061) {
+    if (uniffi_cooklang_sync_client_checksum_func_run() != 17212) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_func_run_download_once() != 43120) {
+    if (uniffi_cooklang_sync_client_checksum_func_run_download_once() != 32539) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_func_run_upload_once() != 56183) {
+    if (uniffi_cooklang_sync_client_checksum_func_run_upload_once() != 13876) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_func_wait_remote_update() != 41562) {
+    if (uniffi_cooklang_sync_client_checksum_func_wait_remote_update() != 1018) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_method_synccontext_cancel() != 42963) {
+    if (uniffi_cooklang_sync_client_checksum_method_synccontext_cancel() != 17800) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_method_synccontext_set_listener() != 49484) {
+    if (uniffi_cooklang_sync_client_checksum_method_synccontext_set_listener() != 42823) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_method_syncstatuslistener_on_status_changed() != 46175) {
+    if (uniffi_cooklang_sync_client_checksum_method_syncstatuslistener_on_status_changed() != 664) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_method_syncstatuslistener_on_complete() != 58858) {
+    if (uniffi_cooklang_sync_client_checksum_method_syncstatuslistener_on_complete() != 23110) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cooklang_sync_client_checksum_constructor_synccontext_new() != 41700) {
+    if (uniffi_cooklang_sync_client_checksum_constructor_synccontext_new() != 39891) {
         return InitializationResult.apiChecksumMismatch
     }
 

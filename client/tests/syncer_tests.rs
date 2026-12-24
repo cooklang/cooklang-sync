@@ -843,6 +843,130 @@ async fn run_commits_local_changes_only_after_the_download_has_finished() {
 }
 
 // ---------------------------------------------------------------------------
+// The account is at its storage limit
+// ---------------------------------------------------------------------------
+
+/// Has room for about 3 MB.
+#[derive(Clone, Default)]
+struct FullServer {
+    stored: Arc<std::sync::Mutex<String>>,
+    uploads: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Respond for FullServer {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        let mut stored = self.stored.lock().unwrap();
+        if request.url.path() == "/chunks/upload" {
+            let mut uploads = self.uploads.lock().unwrap();
+            *uploads += 1;
+            if stored.len() + body.len() > 3_200_000 {
+                return ResponseTemplate::new(507);
+            }
+            stored.push_str(&body);
+            return ResponseTemplate::new(200);
+        }
+
+        let ids = body.split("chunk_ids=").nth(1).unwrap_or_default();
+        let ids = ids.split('&').next().unwrap_or_default();
+        let missing: Vec<&str> = ids.split("%2C").filter(|id| !stored.contains(id)).collect();
+        ResponseTemplate::new(200).set_body_json(if missing.is_empty() {
+            serde_json::json!({ "Success": 100 })
+        } else {
+            serde_json::json!({ "NeedChunks": missing.join(",") })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_account_still_downloads_and_deletes_and_does_not_keep_uploading() {
+    let server = MockServer::start().await;
+    let full = FullServer::default();
+    Mock::given(method("POST"))
+        .respond_with(full.clone())
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/poll"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
+        .mount(&server)
+        .await;
+
+    // Together too large for the account, and changed before the recipe.
+    let base = common::client_base();
+    let photo: Vec<u8> = (0..3_300_000u32).map(|i| (i / 1000) as u8).collect();
+    std::fs::write(base.dir.path().join("a.cook"), "Milk\n").unwrap();
+    std::fs::write(base.dir.path().join("photo.jpg"), &photo).unwrap();
+    {
+        let conn = &mut get_connection(&base.pool).expect("checkout");
+        let files = [
+            sample_create("photo.jpg", 3_300_000),
+            sample_create("a.cook", 5),
+        ];
+        registry::create(conn, &files).expect("create");
+        let gone = DeleteForm {
+            path: "gone.cook".into(),
+            jid: None,
+            size: 0,
+            modified_at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            deleted: true,
+            namespace_id: NS,
+        };
+        registry::delete(conn, &[gone]).expect("delete");
+    }
+
+    let remote = Remote::new(&server.uri(), TOKEN);
+    let token = CancellationToken::new();
+    let listener = Arc::new(RecordingListener::default());
+    let (mut tx, rx) = futures::channel::mpsc::channel(1);
+
+    let stopper = token.clone();
+    tokio::spawn(async move {
+        // The upload loop starts after 5 seconds. A local change then makes
+        // it look again.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let _ = tx.try_send(cooklang_sync_client::models::IndexerUpdateEvent::Updated);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stopper.cancel();
+    });
+
+    syncer::run(
+        token,
+        Some(listener.clone() as Arc<dyn SyncStatusListener>),
+        &base.pool,
+        base.dir.path(),
+        NS,
+        base.chunker,
+        &remote,
+        rx,
+        false,
+    )
+    .await
+    .expect("a full account is not a failed sync");
+
+    let conn = &mut get_connection(&base.pool).expect("checkout");
+    let waiting = registry::updated_locally(conn, NS).expect("updated_locally");
+    let waiting: Vec<&str> = waiting.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(waiting, ["photo.jpg"], "the rest is committed");
+    // Both together, then the recipe, then the photo alone.
+    assert_eq!(*full.uploads.lock().unwrap(), 3, "not tried again so soon");
+
+    let statuses = listener.statuses.lock().unwrap();
+    let first_error = statuses
+        .iter()
+        .position(|s| matches!(s, SyncStatus::Error { .. }))
+        .expect("the app is told");
+    let after = &statuses[first_error..];
+    assert!(after.iter().any(|s| matches!(s, SyncStatus::Downloading)));
+    assert!(!after.iter().any(|s| matches!(s, SyncStatus::Idle)));
+}
+
+// ---------------------------------------------------------------------------
 // What the server sends is not trusted
 // ---------------------------------------------------------------------------
 

@@ -1,7 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::models::SyncStatus;
+use crate::syncer::STORAGE_FULL;
 
 /// Trait for receiving sync status updates
 /// Implementations of this trait in foreign languages (Swift, etc.) will receive
@@ -10,6 +12,54 @@ use crate::models::SyncStatus;
 pub trait SyncStatusListener: Send + Sync {
     fn on_status_changed(&self, status: SyncStatus);
     fn on_complete(&self, success: bool, message: Option<String>);
+}
+
+/// Passes on what the syncer or the indexer reports. The indexer is idle after
+/// every scan, which must not hide that the account's storage is full: only
+/// the syncer knows, and says so whenever it rests.
+pub(crate) struct StatusRelay {
+    listener: Arc<dyn SyncStatusListener>,
+    storage_full: Arc<AtomicBool>,
+    from_syncer: bool,
+}
+
+impl StatusRelay {
+    /// The listeners for the indexer and for the syncer.
+    pub(crate) fn pair(
+        listener: Arc<dyn SyncStatusListener>,
+    ) -> (Arc<dyn SyncStatusListener>, Arc<dyn SyncStatusListener>) {
+        let storage_full = Arc::new(AtomicBool::new(false));
+        let relay = |from_syncer| {
+            Arc::new(StatusRelay {
+                listener: Arc::clone(&listener),
+                storage_full: Arc::clone(&storage_full),
+                from_syncer,
+            })
+        };
+        (relay(false), relay(true))
+    }
+}
+
+impl SyncStatusListener for StatusRelay {
+    fn on_status_changed(&self, status: SyncStatus) {
+        let full = match &status {
+            SyncStatus::Error { message } => message == STORAGE_FULL,
+            SyncStatus::Idle => false,
+            _ => return self.listener.on_status_changed(status),
+        };
+        if self.from_syncer {
+            self.storage_full.store(full, Ordering::Relaxed);
+        } else if self.storage_full.load(Ordering::Relaxed) {
+            return self.listener.on_status_changed(SyncStatus::Error {
+                message: STORAGE_FULL.into(),
+            });
+        }
+        self.listener.on_status_changed(status)
+    }
+
+    fn on_complete(&self, success: bool, message: Option<String>) {
+        self.listener.on_complete(success, message)
+    }
 }
 
 /// Context for managing sync lifecycle, cancellation, and status updates
@@ -79,5 +129,42 @@ impl SyncContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         listener_lock.clone()
+    }
+}
+
+#[cfg(test)]
+mod status_relay_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Seen(std::sync::Mutex<Vec<String>>);
+
+    impl SyncStatusListener for Seen {
+        fn on_status_changed(&self, status: SyncStatus) {
+            self.0.lock().unwrap().push(format!("{status:?}"));
+        }
+        fn on_complete(&self, _success: bool, _message: Option<String>) {}
+    }
+
+    #[test]
+    fn an_idle_indexer_does_not_hide_that_storage_is_full() {
+        let seen = Arc::new(Seen::default());
+        let (indexer, syncer) = StatusRelay::pair(seen.clone());
+        let full = SyncStatus::Error {
+            message: STORAGE_FULL.into(),
+        };
+
+        indexer.on_status_changed(SyncStatus::Idle);
+        syncer.on_status_changed(full.clone());
+        indexer.on_status_changed(SyncStatus::Indexing);
+        indexer.on_status_changed(SyncStatus::Idle);
+        syncer.on_status_changed(SyncStatus::Idle);
+        indexer.on_status_changed(SyncStatus::Idle);
+
+        let full = format!("{full:?}");
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            ["Idle", &full, "Indexing", &full, "Idle", "Idle"]
+        );
     }
 }

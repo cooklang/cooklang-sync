@@ -2,10 +2,11 @@ use futures::{channel::mpsc::Receiver, try_join, StreamExt};
 use std::collections::HashSet;
 use std::path::Path;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, OwnedMutexGuard};
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use log::{debug, error, trace, warn};
@@ -22,6 +23,11 @@ use crate::{SyncStatus, SyncStatusListener};
 type Result<T, E = SyncError> = std::result::Result<T, E>;
 
 const INTERVAL_CHECK_UPLOAD_SEC: Duration = Duration::from_secs(47);
+/// How long to wait before uploading again after the server refused because the
+/// account has reached its storage limit. Every attempt sends up to
+/// `MAX_UPLOAD_SIZE` for nothing.
+const STORAGE_FULL_RETRY: Duration = Duration::from_secs(60 * 60);
+pub(crate) const STORAGE_FULL: &str = "Storage is full: new changes are not uploaded";
 // TODO should be in sync in multiple places
 const MAX_UPLOAD_SIZE: usize = 3_000_000;
 
@@ -33,6 +39,27 @@ pub const DOWNLOAD_BATCH_MAX_CHUNKS: usize = 2_000;
 /// batch well inside the request timeout, and that files show up every few
 /// seconds on a first sync.
 pub const DOWNLOAD_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Set while the server refuses uploads because the account has reached its
+/// storage limit. Downloads go on, so both loops report it when they rest.
+#[derive(Clone, Default)]
+struct StorageFull(Arc<AtomicBool>);
+
+impl StorageFull {
+    fn set(&self, full: bool) {
+        self.0.store(full, Ordering::Relaxed);
+    }
+
+    fn status_at_rest(&self) -> SyncStatus {
+        if self.0.load(Ordering::Relaxed) {
+            SyncStatus::Error {
+                message: STORAGE_FULL.into(),
+            }
+        } else {
+            SyncStatus::Idle
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -56,6 +83,7 @@ pub async fn run(
     // download would never go back for them.
     let turn = Arc::new(Mutex::new(()));
     let first_turn = Arc::clone(&turn).lock_owned().await;
+    let storage_full = StorageFull::default();
 
     if read_only {
         let _ = try_join!(download_loop(
@@ -67,7 +95,8 @@ pub async fn run(
             storage_path,
             namespace_id,
             Arc::clone(&turn),
-            first_turn
+            first_turn,
+            storage_full
         ))?;
     } else {
         let _ = try_join!(
@@ -80,7 +109,8 @@ pub async fn run(
                 storage_path,
                 namespace_id,
                 Arc::clone(&turn),
-                first_turn
+                first_turn,
+                storage_full.clone()
             ),
             upload_loop_in_turn(
                 token.clone(),
@@ -90,7 +120,8 @@ pub async fn run(
                 remote,
                 namespace_id,
                 local_registry_updated_rx,
-                turn
+                turn,
+                storage_full
             ),
         )?;
     }
@@ -109,6 +140,7 @@ async fn download_loop(
     namespace_id: i32,
     turn: Arc<Mutex<()>>,
     first_turn: OwnedMutexGuard<()>,
+    storage_full: StorageFull,
 ) -> Result<()> {
     let mut held_turn = Some(first_turn);
 
@@ -166,7 +198,7 @@ async fn download_loop(
 
         // Return to idle after downloading
         if let Some(ref cb) = listener {
-            cb.on_status_changed(SyncStatus::Idle);
+            cb.on_status_changed(storage_full.status_at_rest());
         }
 
         // need to be longer than request timeout to make sure we don't get
@@ -203,6 +235,7 @@ pub async fn upload_loop(
         namespace_id,
         local_registry_updated_rx,
         Arc::new(Mutex::new(())),
+        StorageFull::default(),
     )
     .await
 }
@@ -218,7 +251,10 @@ async fn upload_loop_in_turn(
     namespace_id: i32,
     mut local_registry_updated_rx: Receiver<models::IndexerUpdateEvent>,
     turn: Arc<Mutex<()>>,
+    storage_full: StorageFull,
 ) -> Result<()> {
+    let mut no_uploads_until: Option<Instant> = None;
+
     // wait for indexer to work first
     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -244,51 +280,97 @@ async fn upload_loop_in_turn(
             cb.on_status_changed(SyncStatus::Uploading);
         }
 
-        let all_committed =
-            check_upload_once(pool, Arc::clone(&chunker), remote, namespace_id).await?;
+        let may_upload = no_uploads_until.is_none_or(|until| Instant::now() >= until);
+        let pass =
+            check_upload(pool, Arc::clone(&chunker), remote, namespace_id, may_upload).await?;
         drop(upload_turn);
+
+        if pass.refused {
+            warn!("{}", STORAGE_FULL);
+            no_uploads_until = Some(Instant::now() + STORAGE_FULL_RETRY);
+        }
+        let full = !pass.all_committed && (pass.refused || !may_upload);
+        storage_full.set(full);
 
         // need to wait only if we didn't upload anything
         // otherwise it should re-run immideately
-        if all_committed {
-            // Return to idle after uploading
-            if let Some(ref cb) = listener {
-                cb.on_status_changed(SyncStatus::Idle);
-            }
-
-            // TODO test that it doesn't cancle stream
-            tokio::select! {
-                _ = token.cancelled() => {
-                    debug!("Upload loop shutting down");
-                    break;
-                }
-                _ = tokio::time::sleep(INTERVAL_CHECK_UPLOAD_SEC) => {},
-                Some(_) = local_registry_updated_rx.next() => {},
-            };
-        } else {
+        if !pass.all_committed && (pass.uploaded || !full) {
             // If we still have work to do, don't set to idle - keep uploading status
             // and immediately continue the loop
+            continue;
         }
+
+        // Return to idle after uploading
+        if let Some(ref cb) = listener {
+            cb.on_status_changed(storage_full.status_at_rest());
+        }
+
+        let wait = if full {
+            STORAGE_FULL_RETRY
+        } else {
+            INTERVAL_CHECK_UPLOAD_SEC
+        };
+
+        // TODO test that it doesn't cancle stream
+        tokio::select! {
+            _ = token.cancelled() => {
+                debug!("Upload loop shutting down");
+                break;
+            }
+            _ = tokio::time::sleep(wait) => {},
+            Some(_) = local_registry_updated_rx.next() => {},
+        };
     }
 
     Ok(())
 }
 
+/// Commits what changed locally and uploads the chunks the server asks for.
+/// Returns whether everything is committed; if not, another pass will commit
+/// what this one uploaded.
 pub async fn check_upload_once(
     pool: &ConnectionPool,
     chunker: Arc<Mutex<Chunker>>,
     remote: &Remote,
     namespace_id: i32,
 ) -> Result<bool> {
+    let pass = check_upload(pool, chunker, remote, namespace_id, true).await?;
+    if pass.refused {
+        return Err(SyncError::Unknown(STORAGE_FULL.into()));
+    }
+    Ok(pass.all_committed)
+}
+
+struct UploadPass {
+    all_committed: bool,
+    /// Some chunks were uploaded, so another pass can commit more.
+    uploaded: bool,
+    /// The account has reached its storage limit.
+    refused: bool,
+}
+
+/// Commits every local change that it can, also those after one that does not
+/// fit: deleting files is how an account gets back under its limit. Without
+/// `may_upload`, changes that need an upload are left for later.
+async fn check_upload(
+    pool: &ConnectionPool,
+    chunker: Arc<Mutex<Chunker>>,
+    remote: &Remote,
+    namespace_id: i32,
+    may_upload: bool,
+) -> Result<UploadPass> {
     debug!("upload scan");
 
     let conn = &mut get_connection(pool)?;
     let to_upload = registry::updated_locally(conn, namespace_id)?;
 
-    let mut upload_queue: Vec<Vec<(String, Vec<u8>)>> = vec![vec![]];
-    let mut size = 0;
-    let mut last = upload_queue.last_mut().unwrap();
-    let mut all_commited = true;
+    // The missing chunks of each file, and how large they are.
+    let mut missing: Vec<(usize, Vec<Chunk>)> = vec![];
+    let mut pass = UploadPass {
+        all_committed: true,
+        uploaded: false,
+        refused: false,
+    };
 
     for f in &to_upload {
         trace!("to upload {:?}", f);
@@ -309,33 +391,89 @@ pub async fn check_upload_once(
                 trace!("commit success");
                 registry::update_jid(conn, f, jid)?;
             }
+            CommitResultStatus::StorageFull => {
+                trace!("no room for the record");
+                pass.all_committed = false;
+                pass.refused = true;
+            }
             CommitResultStatus::NeedChunks(chunks) => {
                 trace!("need chunks");
 
-                all_commited = false;
-
-                for c in chunks.split(',') {
-                    let data = chunker.read_chunk(c)?;
-                    size += data.len();
-                    last.push((c.into(), data));
-
-                    if size > MAX_UPLOAD_SIZE {
-                        upload_queue.push(vec![]);
-                        last = upload_queue.last_mut().unwrap();
-                        size = 0;
-                    }
+                pass.all_committed = false;
+                if !may_upload {
+                    continue;
                 }
+
+                let chunks = chunks
+                    .split(',')
+                    .map(|c| Ok((c.into(), chunker.read_chunk(c)?)))
+                    .collect::<Result<Vec<Chunk>>>()?;
+                missing.push((size_of(&chunks), chunks));
             }
         }
     }
 
-    for batch in upload_queue {
-        if !batch.is_empty() {
-            remote.upload_batch(batch).await?;
+    // Smallest file first: if there is not room for all, one large photo must
+    // not hold up every recipe.
+    missing.sort_by_key(|(size, _)| *size);
+
+    for batch in upload_batches(missing.into_iter().map(|(_, chunks)| chunks)) {
+        // Kept in case the whole does not fit but some of it does.
+        let files = if batch.len() > 1 {
+            batch.clone()
+        } else {
+            vec![]
+        };
+        if remote.upload_batch(batch.concat()).await? {
+            pass.uploaded = true;
+            continue;
         }
+        pass.refused = true;
+        for file in files {
+            if !remote.upload_batch(file).await? {
+                break;
+            }
+            pass.uploaded = true;
+        }
+        break;
     }
 
-    Ok(all_commited)
+    Ok(pass)
+}
+
+type Chunk = (String, Vec<u8>);
+
+fn size_of(chunks: &[Chunk]) -> usize {
+    chunks.iter().map(|(_, data)| data.len()).sum()
+}
+
+/// Splits files into uploads of about `MAX_UPLOAD_SIZE`. An upload is a list
+/// of files; a file larger than one upload is spread over several.
+fn upload_batches(files: impl Iterator<Item = Vec<Chunk>>) -> Vec<Vec<Vec<Chunk>>> {
+    let mut batches = vec![];
+    let mut batch: Vec<Vec<Chunk>> = vec![];
+    let mut size = 0;
+
+    for file in files {
+        let mut part = vec![];
+        for chunk in file {
+            size += chunk.1.len();
+            part.push(chunk);
+
+            if size > MAX_UPLOAD_SIZE {
+                batch.push(std::mem::take(&mut part));
+                batches.push(std::mem::take(&mut batch));
+                size = 0;
+            }
+        }
+        if !part.is_empty() {
+            batch.push(part);
+        }
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 pub async fn check_download_once(

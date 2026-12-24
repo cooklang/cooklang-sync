@@ -204,9 +204,12 @@ pub async fn run_async(
         cb.on_status_changed(SyncStatus::Syncing);
     }
 
+    let (indexer_listener, syncer_listener) =
+        listener.clone().map(context::StatusRelay::pair).unzip();
+
     let indexer = indexer::run(
         token.clone(),
-        listener.clone(),
+        indexer_listener,
         &pool,
         storage_dir,
         namespace_id,
@@ -217,7 +220,7 @@ pub async fn run_async(
 
     let syncer = syncer::run(
         token.clone(),
-        listener.clone(),
+        syncer_listener,
         &pool,
         storage_dir,
         namespace_id,

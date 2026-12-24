@@ -39,6 +39,10 @@ pub struct ResponseFileRecord {
 pub enum CommitResultStatus {
     Success(i32),
     NeedChunks(String),
+    /// The account has reached its storage limit. Not in the response body:
+    /// the server answers with a status.
+    #[serde(skip)]
+    StorageFull,
 }
 
 pub struct Remote {
@@ -104,7 +108,9 @@ impl Remote {
         }
     }
 
-    pub async fn upload_batch(&self, chunks: Vec<(String, Vec<u8>)>) -> Result<()> {
+    /// Uploads chunks. Returns false if the server refuses them because the
+    /// account has reached its storage limit.
+    pub async fn upload_batch(&self, chunks: Vec<(String, Vec<u8>)>) -> Result<bool> {
         trace!(
             "uploading chunks {:?}",
             chunks.iter().map(|(c, _)| c).collect::<Vec<_>>()
@@ -155,7 +161,8 @@ impl Remote {
             .await?;
 
         match response.status() {
-            StatusCode::OK => Ok(()),
+            StatusCode::OK => Ok(true),
+            StatusCode::INSUFFICIENT_STORAGE => Ok(false),
             StatusCode::UNAUTHORIZED => Err(SyncError::Unauthorized),
             StatusCode::PAYMENT_REQUIRED => Err(SyncError::PaymentRequired),
             status => Err(SyncError::Unknown(format!(
@@ -283,6 +290,7 @@ impl Remote {
 
                 Ok(records)
             }
+            StatusCode::INSUFFICIENT_STORAGE => Ok(CommitResultStatus::StorageFull),
             StatusCode::UNAUTHORIZED => Err(SyncError::Unauthorized),
             StatusCode::PAYMENT_REQUIRED => Err(SyncError::PaymentRequired),
             status => Err(SyncError::Unknown(format!(

@@ -1174,7 +1174,10 @@ async fn remote_changes_stay_out_of_hidden_folders() {
         "\u{ad}\u{2060}.github/workflows/ci.yml",
         "\u{fe0f}.git/new.md",
         "a/.vscode/new.md",
+        // Without the link this is a folder like any other.
+        #[cfg(unix)]
         "visible/notes.md",
+        #[cfg(unix)]
         "visible/new.md",
     ];
     for path in paths {

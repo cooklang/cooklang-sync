@@ -1,7 +1,9 @@
 use log::trace;
 use quick_cache::{sync::Cache, Weighter};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use tokio::fs::{self, create_dir_all, File};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
@@ -26,6 +28,27 @@ pub fn estimated_chunk_size(chunk_id: &str) -> usize {
     }
 }
 
+/// Whether `content` is what `chunk_id` names: an id is the first digits of
+/// the content's SHA-256. The server stores chunks of all its users together,
+/// so what it sends is checked before it gets into a file.
+///
+/// An id shorter than a text chunk's names nothing: other content that fits
+/// it is found in no time.
+pub fn content_matches(chunk_id: &str, content: &[u8]) -> bool {
+    chunk_id.len() >= TEXT_HASH_SIZE && sha256_hex(content).starts_with(chunk_id)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write;
+
+    Sha256::digest(data)
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        })
+}
+
 pub struct Chunker {
     cache: InMemoryCache,
     base_path: PathBuf,
@@ -42,6 +65,93 @@ impl Chunker {
         let mut base = self.base_path.clone();
         base.push(path);
         base
+    }
+
+    /// Where a file the server names is on disk. Every write and delete goes
+    /// through here.
+    fn resolve(&self, path: &str) -> Result<PathBuf> {
+        match self.refusal(path)? {
+            None => Ok(self.full_path(path)),
+            Some(reason) => Err(SyncError::from_io_error(
+                path,
+                io::Error::new(io::ErrorKind::InvalidInput, reason),
+            )),
+        }
+    }
+
+    /// Why a file the server names must not be written or deleted, or `None`
+    /// if it may be. Refused is a path that
+    ///
+    /// * is not a plain relative path (absolute, or with `..`),
+    /// * goes through a folder the indexer skips because its name starts with
+    ///   a dot, such as `.git`,
+    /// * leaves the sync folder through a symlink. One that stays inside is
+    ///   fine.
+    ///
+    /// An error is not a refusal: the path could not be looked at this time.
+    fn refusal(&self, path: &str) -> Result<Option<&'static str>> {
+        let relative = Path::new(path);
+        let depth = relative.components().count();
+        if depth == 0
+            || path.contains('\0')
+            || !relative.components().all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Ok(Some("not a path inside the sync folder"));
+        }
+        if in_dot_dir(relative) {
+            return Ok(Some("inside a hidden folder"));
+        }
+
+        let full_path = self.full_path(path);
+        let root = self.base_path.canonicalize();
+
+        // The deepest part of the path that exists shows where the rest will
+        // end up. On Windows this also expands short names like `GIT~1`.
+        for existing in full_path.ancestors().take(depth) {
+            let Ok(meta) = existing.symlink_metadata() else {
+                continue;
+            };
+            let Ok(root) = &root else {
+                // Some Windows drives cannot say where a path leads. There,
+                // no link is followed.
+                if meta.is_symlink() {
+                    return Ok(Some("goes through a link"));
+                }
+                continue;
+            };
+
+            let real = match existing.canonicalize() {
+                Ok(real) => real,
+                Err(_) if meta.is_symlink() => return Ok(Some("goes through a broken link")),
+                // Removed just now.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SyncError::from_io_error(path, e)),
+            };
+            let Ok(inside) = real.strip_prefix(root) else {
+                return Ok(Some("leads outside the sync folder"));
+            };
+            if in_dot_dir(inside)
+                || (existing != full_path && inside.file_name().is_some_and(is_hidden))
+            {
+                return Ok(Some("leads into a hidden folder"));
+            }
+            if existing == full_path && meta.is_symlink() && !is_accepted(inside) {
+                return Ok(Some("leads to a file of a type that is not synced"));
+            }
+            break;
+        }
+
+        Ok(None)
+    }
+
+    /// Why a change the server lists must be left out for good, or `None` if
+    /// it can be applied: its path stays in the sync folder and its type
+    /// cannot make another program run something.
+    pub fn refusal_of_remote(&self, path: &str) -> Result<Option<&'static str>> {
+        if !is_accepted(Path::new(path)) {
+            return Ok(Some("file type is not synced"));
+        }
+        self.refusal(path)
     }
 
     pub async fn hashify(&mut self, path: &str) -> Result<Vec<String>> {
@@ -110,30 +220,22 @@ impl Chunker {
     }
 
     pub fn hash(&self, data: &Vec<u8>, size: usize) -> String {
-        let mut hasher = Sha256::new();
-
-        hasher.update(data);
-
-        let result = hasher.finalize();
-        let hex_string = result.iter().fold(String::with_capacity(64), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{b:02x}");
-            acc
-        });
-
-        hex_string[0..size].to_string()
+        sha256_hex(data)[0..size].to_string()
     }
 
     pub fn exists(&mut self, path: &str) -> bool {
-        let full_path = self.full_path(path);
-
-        full_path.exists()
+        self.resolve(path).is_ok_and(|p| p.exists())
     }
 
     // TODO can be a problem as it expects cache to contain all chunks
     pub async fn save(&mut self, path: &str, hashes: Vec<&str>) -> Result<()> {
         trace!("saving {:?}", path);
-        let full_path = self.full_path(path);
+        let full_path = self.resolve(path)?;
+
+        // Before the file is touched: creating it empties it.
+        if !hashes.iter().all(|hash| self.check_chunk(hash)) {
+            return Err(SyncError::GetFromCacheError);
+        }
 
         if let Some(parent) = full_path.parent() {
             create_dir_all(parent)
@@ -165,7 +267,7 @@ impl Chunker {
 
     pub async fn delete(&mut self, path: &str) -> Result<()> {
         trace!("deleting {:?}", path);
-        let full_path = self.full_path(path);
+        let full_path = self.resolve(path)?;
 
         fs::remove_file(&full_path)
             .await
@@ -180,11 +282,8 @@ impl Chunker {
         //
         // SAFETY: `dir == self.base_path` is a lexical comparison. It is
         // sound here because `full_path` is built by `base_path.clone()`
-        // + `push(path)` with no canonicalization on either side, and the
-        // server-provided `path` is trusted to not contain `..` segments
-        // (the indexer produces forward-slash relative paths via WalkDir,
-        // which never emits parent components). If that contract ever
-        // weakens, harden this guard with `starts_with` or a depth check.
+        // + `push(path)` with no canonicalization on either side, and
+        // `resolve` refuses a `path` with `..` segments.
         let mut parent = full_path.parent();
         while let Some(dir) = parent {
             if dir == self.base_path {
@@ -273,10 +372,57 @@ pub const BINARY_EXTENSIONS: [&str; 8] =
 /// client indexes, hashes and uploads.
 ///
 /// A newer client may sync types this one does not list. Such a file is still
-/// downloaded and recorded, so that it is there for the person to see; every
-/// change to it is left to the clients that know the type.
+/// downloaded and recorded if it is one of `INERT_EXTENSIONS`, so that it is
+/// there for the person to see; every change to it is left to the clients that
+/// know the type.
 pub fn is_listed(p: &Path) -> bool {
     is_text(p) || is_binary(p)
+}
+
+/// File types this client does not sync itself, but accepts from a newer
+/// client that does. Only types no program takes instructions from: whoever
+/// gets hold of a sync token must not be able to replace a script or a
+/// project's settings.
+const INERT_EXTENSIONS: [&str; 18] = [
+    // Synced by clients up to 0.2.8.
+    "cplan",
+    "jxl", "tif", "tiff", "bmp", "pdf", "txt", "csv", "mp4", "m4v", "mov", "webm", "mp3", "m4a",
+    "aac", "wav", "ogg", "flac",
+];
+
+fn is_inert(p: &Path) -> bool {
+    p.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| INERT_EXTENSIONS.iter().any(|i| ext.eq_ignore_ascii_case(i)))
+}
+
+fn is_accepted(p: &Path) -> bool {
+    is_listed(p) || is_inert(p)
+}
+
+/// Whether any folder in `path` is one the indexer skips.
+fn in_dot_dir(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dirs| dirs.iter().any(is_hidden))
+}
+
+/// Whether a name starts with a dot, for the user or for the file system:
+/// some ignore invisible characters, so that a zero-width space and `.git`
+/// opens `.git`.
+fn is_hidden(name: &OsStr) -> bool {
+    name.to_string_lossy()
+        .trim_start_matches(is_ignorable)
+        .starts_with('.')
+}
+
+/// Unicode's Default_Ignorable_Code_Point.
+fn is_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 pub fn is_binary(p: &Path) -> bool {
@@ -668,6 +814,17 @@ mod tests {
             matches!(err, SyncError::GetFromCacheError),
             "expected SyncError::GetFromCacheError for unknown chunk, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn save_leaves_the_file_alone_when_a_chunk_is_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut chunker = Chunker::new(InMemoryCache::new(100, 10_000), temp.path().to_path_buf());
+        std::fs::write(temp.path().join("a.cook"), "old\n").unwrap();
+
+        assert!(chunker.save("a.cook", vec!["deadbeef00"]).await.is_err());
+
+        assert_eq!(std::fs::read(temp.path().join("a.cook")).unwrap(), b"old\n");
     }
 
     #[tokio::test]

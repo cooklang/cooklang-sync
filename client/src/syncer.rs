@@ -8,9 +8,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use log::{debug, error, trace};
+use log::{debug, error, trace, warn};
 
-use crate::chunker::{estimated_chunk_size, is_listed, Chunker};
+use crate::chunker::{content_matches, estimated_chunk_size, is_listed, Chunker};
 use crate::connection::{get_connection, ConnectionPool};
 use crate::errors::SyncError;
 use crate::indexer::truncate_to_seconds;
@@ -372,6 +372,19 @@ async fn check_download(
     // would never be asked for again.
     to_download.sort_by_key(|d| d.id);
 
+    // Left out, not an error: no later pass could get past the record.
+    {
+        let chunker = chunker.lock().await;
+        let mut accepted = Vec::with_capacity(to_download.len());
+        for d in to_download {
+            match chunker.refusal_of_remote(&d.path)? {
+                None => accepted.push(d),
+                Some(reason) => warn!("ignoring a remote change to {:?}: {}", d.path, reason),
+            }
+        }
+        to_download = accepted;
+    }
+
     for batch in download_batches(&to_download) {
         if token.is_some_and(|t| t.is_cancelled()) {
             debug!("download stopped between batches");
@@ -407,6 +420,9 @@ async fn check_download(
             }
         }
 
+        // Chunks whose content is not what their id names.
+        let mut damaged: HashSet<String> = HashSet::new();
+
         if !download_queue.is_empty() {
             let mut downloaded = remote.download_batch(download_queue).await;
 
@@ -427,7 +443,13 @@ async fn check_download(
                 match next {
                     Some(result) => {
                         let (chunk_id, data) = result?;
-                        chunker.save_chunk(&chunk_id, data)?;
+                        if !queued.contains(chunk_id.as_str()) {
+                            warn!("ignoring chunk {:?}, which was not asked for", chunk_id);
+                        } else if content_matches(&chunk_id, &data) {
+                            chunker.save_chunk(&chunk_id, data)?;
+                        } else {
+                            damaged.insert(chunk_id);
+                        }
                     }
                     None => break,
                 }
@@ -436,6 +458,24 @@ async fn check_download(
 
         for d in batch {
             trace!("udpating downloaded files {:?}", d);
+
+            // Left out, not an error: the server has nothing better to send
+            // on the next pass, and every file after this one would wait for
+            // it. The file arrives when it is next changed.
+            if !d.deleted && d.chunk_ids.split(',').any(|c| damaged.contains(c)) {
+                error!("not updating {:?}: the server's copy is damaged", d.path);
+                continue;
+            }
+
+            // A file of a type this client does not index is only the
+            // server's to change if a download put it here. Any other is the
+            // user's own and was never synced.
+            let ours = is_listed(Path::new(&d.path))
+                || registry::is_tracked(conn, namespace_id, &d.path)?;
+            if !ours && chunker.exists(&d.path) {
+                warn!("not touching {:?}: it was not put here by sync", d.path);
+                continue;
+            }
 
             if d.deleted {
                 let form = build_delete_form(&d.path, storage_path, d.id, namespace_id);

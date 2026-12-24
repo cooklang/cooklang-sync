@@ -278,6 +278,12 @@ async fn check_download_once_replaces_an_existing_file_of_a_type_it_does_not_ind
 
     let base = common::client_base();
     tokio::fs::write(base.dir.path().join("IMG_0001.jxl"), b"old bytes").await.unwrap();
+    {
+        // An earlier download put it there.
+        let conn = &mut get_connection(&base.pool).expect("checkout");
+        let form = CreateForm { jid: Some(3), ..sample_create("IMG_0001.jxl", 9) };
+        registry::create(conn, &[form]).expect("create");
+    }
     let remote = Remote::new(&server.uri(), TOKEN);
     let chunker_arc = Arc::new(Mutex::new(base.chunker));
     check_download_once(
@@ -834,4 +840,294 @@ async fn run_commits_local_changes_only_after_the_download_has_finished() {
         commit_asked_at.duration_since(download_asked_at),
         2 * BATCH_TAKES
     );
+}
+
+// ---------------------------------------------------------------------------
+// What the server sends is not trusted
+// ---------------------------------------------------------------------------
+
+/// A sync folder inside a folder of its own, so that a test can see what
+/// happens next to it.
+struct Sandbox {
+    outer: tempfile::TempDir,
+    sync: std::path::PathBuf,
+    pool: cooklang_sync_client::connection::ConnectionPool,
+    _db: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let (pool, db) = common::fresh_client_pool();
+        let outer = tempfile::TempDir::new().unwrap();
+        let sync = outer.path().join("sync");
+        std::fs::create_dir(&sync).unwrap();
+        std::fs::write(outer.path().join("notes.md"), "mine\n").unwrap();
+        Sandbox { outer, sync, pool, _db: db }
+    }
+
+    /// Runs one download pass over records `(id, path, deleted)`, each with
+    /// the content "Eggs\n".
+    async fn download(&self, records: &[(i32, &str, bool)]) -> Result<bool, SyncError> {
+        let (ids, chunks) = text_chunks("Eggs\n").await;
+        self.download_from(records, &ids[0], chunks).await
+    }
+
+    async fn download_from(
+        &self,
+        records: &[(i32, &str, bool)],
+        chunk_id: &str,
+        chunks: HashMap<String, Vec<u8>>,
+    ) -> Result<bool, SyncError> {
+        let server = MockServer::start().await;
+        let list: Vec<_> = records
+            .iter()
+            .map(|(id, path, deleted)| {
+                let chunk_ids = if *deleted { "" } else { chunk_id };
+                serde_json::json!({
+                    "id": id, "path": path, "deleted": deleted, "chunk_ids": chunk_ids
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/metadata/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chunks/download"))
+            .respond_with(ChunkStore { chunks, fail_on: None })
+            .mount(&server)
+            .await;
+
+        let chunker = Chunker::new(InMemoryCache::new(100, 10_000_000), self.sync.clone());
+        let remote = Remote::new(&server.uri(), TOKEN);
+        check_download_once(&self.pool, Arc::new(Mutex::new(chunker)), &remote, &self.sync, NS).await
+    }
+
+    fn tracked(&self) -> Vec<String> {
+        let conn = &mut get_connection(&self.pool).expect("checkout");
+        let rows = registry::non_deleted(conn, NS).expect("non_deleted");
+        rows.into_iter().map(|r| r.path).collect()
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.sync.join(path)).ok()
+    }
+
+    fn assert_outside_untouched(&self, what: &str) {
+        let mut names: Vec<_> = std::fs::read_dir(self.outer.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["notes.md", "sync"], "{what}");
+        let notes = std::fs::read_to_string(self.outer.path().join("notes.md")).unwrap();
+        assert_eq!(notes, "mine\n", "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_paths_outside_the_sync_folder_are_ignored() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir(sandbox.sync.join("a")).unwrap();
+    let absolute = sandbox.outer.path().join("notes.md");
+
+    for path in ["../notes.md", "a/../../notes.md", absolute.to_str().unwrap(), "../new.md", ""] {
+        for deleted in [false, true] {
+            // The record after it still arrives: one bad record must not
+            // stop the sync for good.
+            sandbox
+                .download(&[(1, path, deleted), (2, "good.cook", false)])
+                .await
+                .unwrap_or_else(|e| panic!("{path:?} stopped the sync: {e}"));
+
+            sandbox.assert_outside_untouched(&format!("{path:?} deleted={deleted}"));
+            assert_eq!(sandbox.read("good.cook").as_deref(), Some("Eggs\n"));
+        }
+    }
+    assert!(sandbox.tracked().iter().all(|p| p == "good.cook"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_changes_do_not_follow_links_out_of_the_sync_folder() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new();
+    symlink(sandbox.outer.path(), sandbox.sync.join("up")).unwrap();
+    symlink(sandbox.outer.path().join("notes.md"), sandbox.sync.join("link.md")).unwrap();
+    // Creating the file would create the link's target.
+    symlink(sandbox.outer.path().join("new.md"), sandbox.sync.join("dangling.md")).unwrap();
+
+    for path in ["up/notes.md", "up/new.md", "up/deep/new.md", "link.md", "dangling.md"] {
+        for deleted in [false, true] {
+            sandbox.download(&[(1, path, deleted)]).await.expect(path);
+            sandbox.assert_outside_untouched(&format!("{path:?} deleted={deleted}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn links_and_folder_names_inside_the_sync_folder_keep_working() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir(sandbox.sync.join("Soups")).unwrap();
+    std::os::unix::fs::symlink(sandbox.sync.join("Soups"), sandbox.sync.join("Favourites")).unwrap();
+
+    let paths = ["Meals.cplan", "Favourites/a.cook", "Fall~24/b.cook", "Week~1/c.cook", "GITHUB~1/d.md", ".shopping-list"];
+    for (id, path) in (1..).zip(paths) {
+        sandbox.download(&[(id, path, false)]).await.expect(path);
+        assert_eq!(sandbox.read(path).as_deref(), Some("Eggs\n"), "{path}");
+    }
+    assert_eq!(sandbox.read("Soups/a.cook").as_deref(), Some("Eggs\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_does_not_lend_its_name_to_a_script() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.sync.join("build.sh"), "mine\n").unwrap();
+    std::os::unix::fs::symlink("build.sh", sandbox.sync.join("notes.md")).unwrap();
+
+    sandbox.download(&[(1, "notes.md", false)]).await.expect("skipped");
+
+    assert_eq!(sandbox.read("build.sh").as_deref(), Some("mine\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_that_cannot_be_looked_into_does_not_lose_the_change() {
+    // Skipping the record would lose it for good, because the next pass asks
+    // only for newer ones.
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let locked = sandbox.sync.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = sandbox.download(&[(1, "locked/a.cook", false), (2, "b.cook", false)]).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(result.is_err());
+    sandbox.download(&[(1, "locked/a.cook", false), (2, "b.cook", false)]).await.expect("retry");
+    assert_eq!(sandbox.read("locked/a.cook").as_deref(), Some("Eggs\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_folder_reached_through_a_link_or_hidden_itself_works() {
+    let sandbox = Sandbox::new();
+    let hidden = sandbox.sync.join(".cooklang");
+    std::fs::create_dir(&hidden).unwrap();
+    let mut chunker = Chunker::new(InMemoryCache::new(10, 1000), hidden.clone());
+    chunker.save("a/b.cook", vec![""]).await.expect("hidden root");
+    assert!(hidden.join("a/b.cook").exists());
+
+    #[cfg(unix)]
+    {
+        let link = sandbox.sync.join("link");
+        std::os::unix::fs::symlink(&hidden, &link).unwrap();
+        let mut chunker = Chunker::new(InMemoryCache::new(10, 1000), link);
+        chunker.delete("a/b.cook").await.expect("linked root");
+        assert!(!hidden.join("a").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_changes_stay_out_of_hidden_folders() {
+    let sandbox = Sandbox::new();
+    for dir in [".git", ".github/workflows", "a/.vscode"] {
+        std::fs::create_dir_all(sandbox.sync.join(dir)).unwrap();
+    }
+    std::fs::write(sandbox.sync.join(".git/notes.md"), "mine\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(sandbox.sync.join(".git"), sandbox.sync.join("visible")).unwrap();
+
+    let paths = [
+        ".git/notes.md",
+        ".git/new.md",
+        ".github/workflows/ci.yml",
+        "\u{200b}.github/workflows/ci.yml",
+        "\u{ad}\u{2060}.github/workflows/ci.yml",
+        "\u{fe0f}.git/new.md",
+        "a/.vscode/new.md",
+        "visible/notes.md",
+        "visible/new.md",
+    ];
+    for path in paths {
+        for deleted in [false, true] {
+            sandbox.download(&[(1, path, deleted)]).await.expect(path);
+            assert!(sandbox.tracked().is_empty(), "{path:?} was recorded");
+        }
+        if !path.ends_with("notes.md") {
+            assert_eq!(sandbox.read(path), None, "{path:?} was written");
+        }
+    }
+    assert_eq!(sandbox.read(".git/notes.md").as_deref(), Some("mine\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_changes_do_not_touch_scripts_and_settings() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.sync.join("backup.sh"), "mine\n").unwrap();
+
+    for path in ["backup.sh", "package.json", ".mcp.json", ".bashrc", "Makefile", "evil.exe", "x.svg"] {
+        for deleted in [false, true] {
+            sandbox.download(&[(1, path, deleted)]).await.expect(path);
+        }
+        if path != "backup.sh" {
+            assert_eq!(sandbox.read(path), None, "{path} was written");
+        }
+    }
+    assert_eq!(sandbox.read("backup.sh").as_deref(), Some("mine\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_changes_leave_a_file_that_was_never_synced() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.sync.join("private.pdf"), "mine\n").unwrap();
+
+    // Neither a delete, nor a write that would make a later delete pass.
+    for (id, deleted) in [(1, true), (2, false), (3, true)] {
+        sandbox.download(&[(id, "private.pdf", deleted)]).await.expect("skipped");
+        assert_eq!(sandbox.read("private.pdf").as_deref(), Some("mine\n"));
+    }
+
+    // One that a download put here goes.
+    sandbox.download(&[(4, "synced.pdf", false)]).await.expect("create");
+    assert!(sandbox.read("synced.pdf").is_some());
+    sandbox.download(&[(5, "synced.pdf", true)]).await.expect("delete");
+    assert_eq!(sandbox.read("synced.pdf"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chunk_with_other_content_never_reaches_a_file() {
+    let sandbox = Sandbox::new();
+    let (ids, _) = text_chunks("Eggs\n").await;
+    std::fs::write(sandbox.sync.join("a.cook"), "Old\n").unwrap();
+
+    // One damaged chunk must not stop the sync: deletes and other files after
+    // it still have to arrive.
+    std::fs::write(sandbox.sync.join("gone.cook"), "Old\n").unwrap();
+    let swapped = HashMap::from([(ids[0].clone(), b"Poison\n".to_vec())]);
+    sandbox
+        .download_from(&[(1, "a.cook", false), (2, "gone.cook", true)], &ids[0], swapped)
+        .await
+        .expect("a damaged chunk is not an error");
+
+    assert_eq!(sandbox.read("a.cook").as_deref(), Some("Old\n"));
+    assert_eq!(sandbox.read("gone.cook"), None);
+    assert!(sandbox.tracked().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chunk_id_too_short_to_name_one_content_is_refused() {
+    let sandbox = Sandbox::new();
+    let (ids, _) = text_chunks("Eggs\n").await;
+    let short = &ids[0][..4];
+
+    let chunks = HashMap::from([(short.to_string(), b"Eggs\n".to_vec())]);
+    sandbox.download_from(&[(1, "a.cook", false)], short, chunks).await.expect("skipped");
+
+    assert!(sandbox.tracked().is_empty());
+    assert_eq!(sandbox.read("a.cook"), None);
 }

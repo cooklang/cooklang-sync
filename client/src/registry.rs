@@ -50,6 +50,19 @@ pub fn non_deleted(conn: &mut Connection, namespace_id: i32) -> Result<Vec<FileR
         .load::<FileRecord>(conn)
 }
 
+/// Whether the latest record of `path` is a file, not a delete.
+pub fn is_tracked(conn: &mut Connection, namespace_id: i32, path: &str) -> Result<bool> {
+    let deleted = file_records::table
+        .filter(file_records::namespace_id.eq(namespace_id))
+        .filter(file_records::path.eq(path))
+        .order(file_records::id.desc())
+        .select(file_records::deleted)
+        .first::<bool>(conn)
+        .optional()?;
+
+    Ok(deleted == Some(false))
+}
+
 /// Files that don't have jid
 /// These should be send to remote
 pub fn updated_locally(conn: &mut Connection, namespace_id: i32) -> Result<Vec<FileRecord>> {

@@ -5,7 +5,7 @@ const MIB: i64 = 1024 * 1024;
 
 /// The limits accounts are to get. Until then `migrate-chunks` reports who is
 /// over them.
-pub(crate) const PLANNED_CHUNK_BYTES: i64 = 1024 * MIB;
+pub(crate) const PLANNED_CHUNK_BYTES: i64 = 10 * 1024 * MIB;
 pub(crate) const PLANNED_RECORD_BYTES: i64 = 200 * MIB;
 
 /// A stored chunk is a file, which takes up space on the disk however short

@@ -20,18 +20,25 @@ use crate::storage;
 pub struct MigrateOptions {
     /// Link the chunks back into the shared tree.
     pub back: bool,
+    /// Only link the chunks, so that there is little left to do when the
+    /// accounts are moved. Until then the server does not look at the links.
+    pub prepare: bool,
     pub dry_run: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MigrateReport {
-    /// Accounts moved (or that would be, in a dry run).
+    /// Accounts moved or prepared (or that would be, in a dry run).
     pub moved: u64,
     /// Accounts whose chunks were where they belong already.
     pub skipped: u64,
     /// Accounts that store more chunks or records than they may, or than is
     /// planned if there is no limit yet.
     pub over_quota: Vec<i32>,
+    /// Chunks that were not in the folders before.
+    pub linked: u64,
+    /// How many of them were copied, because they could not be linked.
+    pub copied: u64,
     /// Chunks whose content is not what their id names.
     pub damaged: u64,
     /// Chunks that are referenced but not stored.
@@ -46,6 +53,7 @@ pub enum MigrateError {
     Io(io::Error),
     NoChunks,
     NoAccounts,
+    NoLinks,
 }
 
 impl fmt::Display for MigrateError {
@@ -56,6 +64,10 @@ impl fmt::Display for MigrateError {
             MigrateError::NoChunks => write!(
                 f,
                 "none of the chunks that the database references are in the upload dir (wrong UPLOAD_DIR?)"
+            ),
+            MigrateError::NoLinks => write!(
+                f,
+                "files in the upload dir cannot be linked; preparing would copy all chunks"
             ),
             // A server from before would go on storing chunks in the shared
             // tree, where nobody looks for a moved account.
@@ -88,6 +100,9 @@ pub fn migrate(
     if !has_accounts && !opts.dry_run {
         return Err(MigrateError::NoAccounts);
     }
+    if opts.prepare && !opts.dry_run && !storage::can_link(upload_dir).map_err(MigrateError::Io)? {
+        return Err(MigrateError::NoLinks);
+    }
 
     let mut report = MigrateReport::default();
     if opts.back {
@@ -117,6 +132,10 @@ pub fn migrate(
         // An account that was moved is looked at too: a run with the wrong
         // upload dir may have missed some of its chunks.
         let was_moved = has_accounts && chunks_moved(conn, user_id)? == Some(true);
+        if was_moved && opts.prepare {
+            report.skipped += 1;
+            continue;
+        }
         let ids = chunk_ids_of(conn, user_id)?;
         let moved = match storage::move_chunks(upload_dir, user_id, &ids, opts.dry_run) {
             Ok(moved) => moved,
@@ -128,7 +147,7 @@ pub fn migrate(
         if moved.found_nothing() && !has_shared_tree {
             return Err(MigrateError::NoChunks);
         }
-        if !opts.dry_run {
+        if !opts.dry_run && !opts.prepare {
             if was_moved {
                 release_storage(conn, user_id, -moved.linked_bytes)?;
             } else {
@@ -140,6 +159,8 @@ pub fn migrate(
         let record_limit = quota::record_limit().unwrap_or(quota::PLANNED_RECORD_BYTES);
         let over_chunks = moved.bytes > chunk_limit;
         let over_records = record_bytes > record_limit;
+        report.linked += moved.linked;
+        report.copied += moved.copied;
         report.damaged += moved.damaged.len() as u64;
         report.missing += moved.missing;
         if over_chunks || over_records {
@@ -168,15 +189,20 @@ pub fn migrate(
 }
 
 const USAGE: &str = "\
-Usage: migrate-chunks [--dry-run] [--back]
+Usage: migrate-chunks [--dry-run] [--prepare | --back]
 
 Moves chunks into the folders of the accounts that use them. The server does
 the same for an account when it next syncs, so this is only for the others.
 Both only happen with SYNC_USER_FOLDERS=1. Set it for the server first.
 
+  --prepare   only link the chunks into the folders, and leave the accounts
+              and the server as they are. Works without the setting, while the
+              server runs, and as often as you like: each run adds what is new.
+              Moving the accounts later then takes little time
+
   --dry-run   report what would be done, change nothing; works without the
               setting, and before the new server version is deployed.
-              Also names the accounts that store more than 1 GiB of chunks or
+              Also names the accounts that store more than 10 GiB of chunks or
               200 MiB of file records, or than SYNC_STORAGE_QUOTA_BYTES and
               SYNC_RECORDS_QUOTA_BYTES if those are set
   --back      put the chunks back where server versions up to 0.4.3 look for
@@ -192,8 +218,12 @@ pub fn parse_args(args: &[String]) -> Result<MigrateOptions, String> {
         match arg.as_str() {
             "--dry-run" => opts.dry_run = true,
             "--back" => opts.back = true,
+            "--prepare" => opts.prepare = true,
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if opts.prepare && opts.back {
+        return Err("--prepare and --back exclude each other".into());
     }
     Ok(opts)
 }
@@ -213,10 +243,10 @@ pub fn run_cli() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !opts.dry_run && !opts.back && !storage::moves_accounts() {
+    if !(opts.dry_run || opts.back || opts.prepare || storage::moves_accounts()) {
         eprintln!(
             "not moving chunks: SYNC_USER_FOLDERS is off. Turn it on for the server and restart \
-             that first, or use --dry-run."
+             that first, or use --dry-run or --prepare."
         );
         return ExitCode::FAILURE;
     }
@@ -237,11 +267,20 @@ pub fn run_cli() -> ExitCode {
         eprintln!("error: {error}");
     }
     println!(
-        "{} accounts {}, {} moved before; {} damaged and {} missing chunks; \
+        "{} accounts {}, {} moved before; {} chunks {}, {} of them copied; \
+         {} damaged and {} missing chunks; \
          over a limit: {:?}; {} errors",
         report.moved,
-        if opts.dry_run { "to move" } else { "moved" },
+        match (opts.prepare, opts.dry_run) {
+            (false, false) => "moved",
+            (false, true) => "to move",
+            (true, false) => "prepared",
+            (true, true) => "to prepare",
+        },
         report.skipped,
+        report.linked,
+        if opts.dry_run { "to link" } else { "linked" },
+        report.copied,
         report.damaged,
         report.missing,
         report.over_quota,

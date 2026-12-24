@@ -733,3 +733,35 @@ fn there_are_no_limits_by_default() {
         .1
         .contains("Success"));
 }
+
+#[test]
+fn prepared_folders_are_not_used_until_accounts_are_moved() {
+    use cooklang_sync_server::migrate::{migrate, MigrateOptions};
+    let server = shared_server(None);
+    let [eggs, milk] = [&b"Eggs\n"[..], b"Milk\n"].map(|c| id_of(c, 10));
+    assert_eq!(server.upload(1, &[(&eggs, b"Eggs\n")]), Status::Ok);
+    assert!(server
+        .commit_chunks(1, "a.cook", &eggs)
+        .1
+        .contains("Success"));
+    let opts = MigrateOptions {
+        prepare: true,
+        ..Default::default()
+    };
+    migrate(&mut server.conn(), server.upload.path(), opts, |_| ()).unwrap();
+    assert!(server.stored(1, &eggs).is_some());
+
+    // Goes to the shared tree, where the account still is.
+    assert_eq!(server.upload(1, &[(&milk, b"Milk\n")]), Status::Ok);
+    assert!(server
+        .commit_chunks(1, "b.cook", &milk)
+        .1
+        .contains("Success"));
+    assert_eq!(server.stored(1, &milk), None);
+
+    std::env::set_var("SYNC_USER_FOLDERS", "1");
+    assert!(server.download(1, &milk).1.contains("Milk"));
+    assert!(server.download(1, &eggs).1.contains("Eggs"));
+    assert!(server.stored(1, &milk).is_some());
+    std::env::remove_var("SYNC_USER_FOLDERS");
+}

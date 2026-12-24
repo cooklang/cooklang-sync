@@ -261,6 +261,8 @@ pub(crate) struct Moved {
     pub(crate) linked_bytes: i64,
     /// As counted against the quota.
     pub(crate) bytes: i64,
+    /// How many had to be copied, because they could not be linked.
+    pub(crate) copied: u64,
     /// Referenced, but not stored anywhere.
     pub(crate) missing: u64,
     pub(crate) damaged: Vec<String>,
@@ -292,7 +294,9 @@ impl std::fmt::Display for Moved {
 }
 
 /// Links the chunks `ids` from the shared tree into the account's folder.
-/// What is there already stays, so a move that was cut short can be repeated.
+/// What is there already stays, so a move can be repeated, whether it was cut
+/// short or made ahead of time (`migrate-chunks --prepare`). Only a damaged
+/// chunk is replaced, if the shared one was repaired since.
 pub(crate) fn move_chunks(
     upload_dir: &Path,
     user_id: i32,
@@ -307,36 +311,55 @@ pub(crate) fn move_chunks(
         let Some(id) = ChunkId::parse(id).filter(|id| !id.is_empty()) else {
             continue;
         };
-        if let Some(there) = chunks.readable(&id) {
+        let charge_of = |path: &Path| match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(quota::charge(meta.len()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        if let Some(bytes) = charge_of(&chunks.path(&id))? {
             moved.chunks += 1;
-            moved.bytes += quota::charge(std::fs::metadata(there)?.len());
+            moved.bytes += bytes;
             continue;
         }
 
+        let damaged = chunks.damaged_path(&id);
+        let damaged_bytes = charge_of(&damaged)?;
         let from = upload_dir.join(id.relative_path());
         let content = match std::fs::read(&from) {
-            Ok(content) => content,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                moved.missing += 1;
-                continue;
-            }
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let to = if id.matches(&content) {
+        let intact = content.as_ref().is_some_and(|c| id.matches(c));
+        if let Some(bytes) = damaged_bytes.filter(|_| !intact) {
+            moved.chunks += 1;
+            moved.bytes += bytes;
+            moved.damaged.push(id.id().to_owned());
+            continue;
+        }
+        let Some(content) = content else {
+            moved.missing += 1;
+            continue;
+        };
+
+        let to = if intact {
             chunks.path(&id)
         } else {
             moved.damaged.push(id.id().to_owned());
-            chunks.damaged_path(&id)
+            damaged.clone()
         };
         if !dry_run {
-            link(&from, &to, &content)?;
+            moved.copied += u64::from(!link(&from, &to, &content)?);
+            if damaged_bytes.is_some() {
+                std::fs::remove_file(&damaged)?;
+            }
             dirs.extend(to.parent().map(Path::to_owned));
         }
         let bytes = quota::charge(content.len() as u64);
         moved.chunks += 1;
         moved.linked += 1;
         moved.bytes += bytes;
-        moved.linked_bytes += bytes;
+        moved.linked_bytes += bytes - damaged_bytes.unwrap_or(0);
     }
 
     // On disk before the database says so: after a crash nobody would look
@@ -457,15 +480,32 @@ pub(crate) fn accounts(upload_dir: &Path) -> io::Result<Vec<i32>> {
     Ok(accounts)
 }
 
-fn link(from: &Path, to: &Path, content: &[u8]) -> io::Result<()> {
+/// Whether files in the shared tree can be linked into account folders.
+pub(crate) fn can_link(upload_dir: &Path) -> io::Result<bool> {
+    let users = upload_dir.join(USERS_DIR);
+    std::fs::create_dir_all(&users)?;
+    let file = tempfile::Builder::new()
+        .prefix(".upload-")
+        .tempfile_in(upload_dir)?;
+    let name = file.path().file_name().unwrap_or_default();
+    let link = users.join(name);
+    let linked = std::fs::hard_link(file.path(), &link).is_ok();
+    if linked {
+        std::fs::remove_file(link)?;
+    }
+    Ok(linked)
+}
+
+/// Returns false if the file had to be copied.
+fn link(from: &Path, to: &Path, content: &[u8]) -> io::Result<bool> {
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;
     }
     match std::fs::hard_link(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(true),
         // Not every file system has links, and a file can only have so many.
-        Err(_) => write(to, content),
+        Err(_) => write(to, content).map(|()| false),
     }
 }
 

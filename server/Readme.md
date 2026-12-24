@@ -12,8 +12,19 @@ To see what turning it on will do, at any time and without changing anything:
     migrate-chunks --dry-run
 
 It lists what each account stores, damaged chunks, and accounts over the limits
-below (over 1 GiB and 200 MiB if none are set). It also works on the database
+below (over 10 GiB and 200 MiB if none are set). It also works on the database
 of an older server.
+
+Moving an account means reading all its chunks once. To do that ahead of time:
+
+    migrate-chunks --prepare
+
+It links the chunks into the folders, but no account is moved: the server goes
+on with the shared tree and does not look at the links. It can run while the
+server does, and again at any time to add what is new. It refuses to run where
+files cannot be linked, because it would copy everything. `gc-chunks` removes
+links that are no longer needed, and counts the bytes of a chunk for each place
+it is deleted from.
 
 To turn it on, set the variable for the server and restart it. An account's
 chunks are linked into its folder when it next syncs. Links take almost no

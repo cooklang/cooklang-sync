@@ -5,10 +5,14 @@ use std::time::{Duration, SystemTime};
 
 use rocket::form::{self, FromFormField, ValueField};
 use rocket::request::FromParam;
+use sha2::{Digest, Sha256};
 
 /// Maximum accepted length of a chunk id. Clients send truncated hex SHA-256
 /// digests, so anything longer than a full digest is never legitimate.
 pub const MAX_CHUNK_ID_LEN: usize = 64;
+
+const TEXT_ID_LEN: usize = 10;
+const BINARY_ID_LEN: usize = 32;
 
 /// A _probably_ unique chunk ID.
 ///
@@ -98,6 +102,25 @@ impl<'a> ChunkId<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether `content` is what this id names: ids are the first digits of
+    /// the content's SHA-256, 10 for a line of text and 32 for a piece of a
+    /// binary file. Every client since 0.2.0 makes them this way. No other
+    /// length is accepted: a shorter id is easy to match with any content.
+    pub fn matches(&self, content: &[u8]) -> bool {
+        use std::fmt::Write;
+
+        let id = self.id();
+        if id.len() != TEXT_ID_LEN && id.len() != BINARY_ID_LEN {
+            return false;
+        }
+
+        let mut hex = String::with_capacity(MAX_CHUNK_ID_LEN);
+        for byte in Sha256::digest(content).iter() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex.starts_with(id)
     }
 
     /// Returns whether the chunk is already stored on the server.
@@ -243,6 +266,22 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         assert!(!refresh_mtime(&path, &meta));
+    }
+
+    #[test]
+    fn matches_only_a_digest_prefix_of_a_known_length() {
+        // SHA-256("abc"), FIPS 180-2 test vector.
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let id = |len: usize| ChunkId::parse(&digest[..len]).unwrap();
+
+        assert!(id(10).matches(b"abc"));
+        assert!(id(32).matches(b"abc"));
+        assert!(!id(10).matches(b"abd"));
+        assert!(!id(32).matches(b"abd"));
+        for len in [0, 1, 9, 11, 31, 33, 64] {
+            assert!(!id(len).matches(b"abc"), "accepted {len} digits");
+        }
+        assert!(!ChunkId::parse("BA7816BF8F").unwrap().matches(b"abc"));
     }
 
     #[test]

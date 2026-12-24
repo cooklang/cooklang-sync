@@ -9,3 +9,11 @@ diesel::table! {
         chunk_ids -> Text,
     }
 }
+
+diesel::table! {
+    chunk_usage (user_id, chunk_id) {
+        user_id -> Integer,
+        chunk_id -> Text,
+        size -> BigInt,
+    }
+}

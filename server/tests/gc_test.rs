@@ -31,6 +31,15 @@ fn env() -> Env {
     )
     .execute(&mut conn)
     .unwrap();
+    diesel::sql_query(
+        "CREATE TABLE chunk_usage (
+           user_id INTEGER NOT NULL,
+           chunk_id VARCHAR NOT NULL,
+           size BIGINT NOT NULL,
+           PRIMARY KEY (user_id, chunk_id))",
+    )
+    .execute(&mut conn)
+    .unwrap();
     Env {
         conn,
         upload: tempfile::TempDir::new().unwrap(),
@@ -251,4 +260,40 @@ fn refuses_to_delete_when_no_record_references_a_chunk() {
         assert!(collect_garbage(&mut e.conn, &opts).is_err());
         assert!(old.exists());
     }
+}
+
+#[test]
+fn deleted_chunks_no_longer_count_against_a_quota() {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        chunk_id: String,
+    }
+
+    let mut e = env();
+    e.record(1, "a.cook", false, "aakept");
+    e.chunk("aakept", 2 * DAY);
+    e.chunk("orphan", 2 * DAY);
+    diesel::sql_query(
+        "INSERT INTO chunk_usage VALUES (1, 'aakept', 1024), (1, 'orphan', 1024), (2, 'orphan', 1024)",
+    )
+    .execute(&mut e.conn)
+    .unwrap();
+    let counted = |conn: &mut DbConnection| -> Vec<String> {
+        diesel::sql_query("SELECT chunk_id FROM chunk_usage ORDER BY chunk_id")
+            .load::<Row>(conn)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.chunk_id)
+            .collect()
+    };
+
+    let dry_run = e.opts(true);
+    collect_garbage(&mut e.conn, &dry_run).unwrap();
+    assert_eq!(counted(&mut e.conn).len(), 3, "a dry run changes nothing");
+
+    let opts = e.opts(false);
+    let report = collect_garbage(&mut e.conn, &opts).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(counted(&mut e.conn), vec!["aakept"]);
 }

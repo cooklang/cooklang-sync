@@ -2,8 +2,7 @@ use multer::Multipart;
 use rocket::data::{Data, Limits};
 use rocket::fairing::AdHoc;
 use rocket::response::content::RawText;
-use rocket::tokio::fs::{self, create_dir_all};
-use rocket::tokio::io::AsyncWriteExt;
+use rocket::tokio::fs;
 
 use rocket::async_stream::stream;
 
@@ -13,88 +12,41 @@ use rocket::tokio::fs::File;
 
 use crate::auth::EntitledUser;
 use crate::chunk_id::ChunkId;
+use crate::metadata::db::LazyDb;
 
+mod quota;
 mod request;
 mod response;
+mod store;
 
 use crate::chunks::request::RawContentType;
 
-fn io_error(e: std::io::Error) -> Status {
-    error!("chunk storage error: {:?}", e);
-    Status::InternalServerError
-}
-
-#[post("/", format = "multipart/form-data", data = "<upload>")]
-async fn upload_chunks_deprecated(
-    _user: EntitledUser,
-    content_type: RawContentType<'_>,
-    limits: &Limits,
-    upload: Data<'_>,
-) -> Result<(), Status> {
-    let boundary = multer::parse_boundary(content_type.0).unwrap();
-    let upload_stream = upload.open(limits.get("data-form").unwrap());
-    let mut multipart = Multipart::new(tokio_util::io::ReaderStream::new(upload_stream), boundary);
-
-    while let Ok(Some(mut field)) = multipart.next_field().await {
-        // The field name is client-controlled and is used to build a path on
-        // disk, so it must be validated before use.
-        let chunk_id = match field.name().and_then(ChunkId::parse) {
-            Some(id) => id,
-            None => {
-                warn!("rejecting chunk upload with invalid chunk id");
-                return Err(Status::BadRequest);
-            }
-        };
-
-        if chunk_id.is_empty() {
-            continue;
-        }
-
-        let full_path = chunk_id.file_path();
-
-        if let Some(parent) = full_path.parent() {
-            create_dir_all(parent).await.map_err(io_error)?;
-        }
-
-        let mut file = File::create(full_path.clone()).await.map_err(io_error)?;
-
-        while let Some(chunk) = match field.chunk().await {
-            Ok(v) => v,
-            Err(_e) => {
-                fs::remove_file(&full_path).await.ok();
-
-                // TODO
-                panic!("Error reading chunk");
-            }
-        } {
-            let _ = file.write_all(&chunk).await.map_err(|_| {
-                std::fs::remove_file(&full_path).ok();
-            });
-        }
-    }
-
-    Ok(())
-}
-
+/// Stores chunks other uploads and downloads share, so nothing a client sends
+/// is trusted: content is only stored under the id it hashes to, and a chunk
+/// that is stored intact is never replaced (see `store`).
 #[post("/upload", format = "multipart/form-data", data = "<upload>")]
 async fn upload_chunks(
-    _user: EntitledUser,
+    user: EntitledUser,
     content_type: RawContentType<'_>,
     limits: &Limits,
+    db: LazyDb<'_>,
     upload: Data<'_>,
 ) -> Result<(), Status> {
-    let boundary = multer::parse_boundary(content_type.0).unwrap();
-    let upload_stream = upload.open(limits.get("data-form").unwrap());
+    let boundary = multer::parse_boundary(content_type.0).map_err(|_| Status::BadRequest)?;
+    let limit = limits.get("data-form").unwrap_or(Limits::DATA_FORM);
+    let upload_stream = upload.open(limit);
     let mut multipart = Multipart::new(tokio_util::io::ReaderStream::new(upload_stream), boundary);
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
-        // The field name is client-controlled and is used to build a path on
-        // disk, so it must be validated before use.
+    let mut received = Vec::new();
+    let mut outcome = Ok(());
+
+    while let Ok(Some(field)) = multipart.next_field().await {
         let chunk_id = match field.name().and_then(ChunkId::parse) {
-            Some(id) => id,
+            Some(id) => id.id().to_owned(),
             None => {
                 warn!("rejecting chunk upload with invalid chunk id");
-                return Err(Status::BadRequest);
+                outcome = Err(Status::BadRequest);
+                break;
             }
         };
 
@@ -102,31 +54,21 @@ async fn upload_chunks(
             continue;
         }
 
-        let full_path = chunk_id.file_path();
-
-        if let Some(parent) = full_path.parent() {
-            create_dir_all(parent).await.map_err(io_error)?;
-        }
-
-        let mut file = File::create(full_path.clone()).await.map_err(io_error)?;
-
-        while let Some(chunk) = match field.chunk().await {
-            Ok(v) => v,
+        match field.bytes().await {
+            Ok(content) => received.push((chunk_id, content)),
             Err(e) => {
                 error!("Error reading chunk {:?}", e);
-                fs::remove_file(&full_path).await.ok();
-
-                // TODO
-                panic!("Error reading chunk");
+                outcome = Err(Status::BadRequest);
+                break;
             }
-        } {
-            let _ = file.write_all(&chunk).await.map_err(|_| {
-                std::fs::remove_file(&full_path).ok();
-            });
         }
     }
 
-    Ok(())
+    // What arrived whole is kept even if the rest did not. A first sync can
+    // send more than fits in one request, and gets through because every
+    // attempt leaves fewer chunks to send.
+    store::store(user.id, &db, received).await?;
+    outcome
 }
 
 /// Downloads chunk from a storage
@@ -222,12 +164,12 @@ pub fn stage() -> AdHoc {
             "sync_entitlement_enforcement_mode={}",
             crate::auth::current_mode_name()
         );
+        info!("sync_storage_quota_bytes={:?}", quota::limit());
 
         rocket.register("/", crate::catchers::catchers()).mount(
             "/chunks",
             routes![
                 upload_chunks,
-                upload_chunks_deprecated,
                 retrieve,
                 download_chunks
             ],

@@ -46,6 +46,15 @@ fn env() -> Env {
     )
     .execute(&mut conn)
     .unwrap();
+    diesel::sql_query(
+        "CREATE TABLE chunk_usage (
+           user_id INTEGER NOT NULL,
+           chunk_id VARCHAR NOT NULL,
+           size BIGINT NOT NULL,
+           PRIMARY KEY (user_id, chunk_id))",
+    )
+    .execute(&mut conn)
+    .unwrap();
     Env {
         conn,
         upload: tempfile::TempDir::new().unwrap(),

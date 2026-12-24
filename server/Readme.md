@@ -1,3 +1,20 @@
+# Storage quota
+
+An account can store 1 GiB. Set `SYNC_STORAGE_QUOTA_BYTES` to change that, or
+to `0` for no quota. An upload that would go over it is refused with 507, and
+the account's sync stops until there is room.
+
+What counts is the chunks an account uploaded that the server still stores, at
+least 1 KiB each. A chunk that was already stored counts for whoever uploaded
+it first. Chunks uploaded before the quota existed do not count. Deleting a
+file does not free space by itself, because its versions stay restorable: space
+is freed when `gc-chunks` deletes the chunks, after `prune-versions` dropped
+the versions that used them. The latest content of a file is never pruned, so
+deleting files alone does not get an account back under its quota.
+
+`gc-chunks` needs a table that the server creates when it starts: deploy the
+server first. Until then the job fails without deleting anything.
+
 # Chunk garbage collection
 
 `gc-chunks` deletes chunk files that no file record references. Every record

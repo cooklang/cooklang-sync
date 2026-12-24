@@ -55,6 +55,27 @@ async fn commit(
     uuid: String,
     commit_payload: Form<request::CommitPayload<'_>>,
 ) -> Result<Json<response::CommitResultStatus>, CommitError> {
+    if !request::is_safe_path(commit_payload.path()) {
+        // A client that was sent such a record before they were refused marks
+        // the file deleted. Success stops it retrying; nothing is stored.
+        if commit_payload.is_delete() {
+            let path = commit_payload.path().to_owned();
+            let user_id = user.id;
+            let existing = db
+                .run(move |conn| latest_for_path(conn, user_id, &path))
+                .await?;
+            if let Some(existing) = existing {
+                return Ok(Json(response::CommitResultStatus::Success(existing.id)));
+            }
+        }
+        rocket::warn!(
+            "refused commit of a path outside the sync folder: user_id={} path={:?}",
+            user.id,
+            commit_payload.path()
+        );
+        return Err(CommitError::BadRequest("invalid path"));
+    }
+
     let to_be_uploaded = commit_payload
         .non_local_chunks()
         .ok_or(CommitError::BadRequest("invalid chunk id"))?;
@@ -132,7 +153,9 @@ async fn has_files(db: Db, user: User) -> Result<Json<bool>> {
 // return back array of jid, path, hashes for all jid since requested
 #[get("/list?<jid>")]
 async fn list(db: Db, user: EntitledUser, jid: i32) -> Result<Json<Vec<FileRecord>>> {
-    let records = db.run(move |conn| db_list(conn, user.id, jid)).await?;
+    let mut records = db.run(move |conn| db_list(conn, user.id, jid)).await?;
+    // Stored before commits of such paths were refused.
+    records.retain(|r| request::is_safe_path(&r.path));
 
     Ok(Json(records))
 }

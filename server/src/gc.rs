@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use crate::chunk_id::{ChunkId, REFERENCE_REFRESH};
-use crate::metadata::db::for_each_referenced_chunk_ids;
+use crate::metadata::db::{for_each_referenced_chunk_ids, release_chunk};
 pub use crate::metadata::db::DbConnection;
 
 /// Chunks younger than this are never deleted by default.
@@ -263,6 +263,9 @@ fn sweep(
         }
 
         if !opts.dry_run {
+            // The uploaders get the space back. Before the file goes: if this
+            // run stops in between, the next one still finds the file.
+            release_chunk(conn, &candidate.id)?;
             match fs::remove_file(&candidate.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

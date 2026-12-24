@@ -343,3 +343,43 @@ fn accounts_in_the_shared_tree_are_counted_again() {
     assert_eq!(counted(true), vec![77, 0, 9]);
     assert_eq!(counted(false), vec![2048, 1024 + 5000, 0]);
 }
+
+/// `migrate-chunks --prepare` leaves folders that the server does not use yet.
+#[test]
+fn a_prepared_folder_is_cleaned_but_not_counted() {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        stored_bytes: i64,
+    }
+
+    let mut e = env();
+    // "aanew" was uploaded after the folder was prepared, "aaold" was pruned.
+    e.record(1, "a.cook", false, "aakept,aanew");
+    let old = 2 * DAY;
+    let mut kept = vec![e.chunk("aanew", old)];
+    let mut deleted = Vec::new();
+    for (id, files) in [("aakept", &mut kept), ("aaold", &mut deleted)] {
+        let shared = e.chunk(id, old);
+        let link = e.upload.path().join("users/1/a").join(id);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::hard_link(&shared, &link).unwrap();
+        files.extend([shared, link]);
+    }
+    diesel::sql_query("INSERT INTO accounts (user_id, stored_bytes) VALUES (1, 77)")
+        .execute(&mut e.conn)
+        .unwrap();
+
+    // The second run starts from a count that is right already.
+    for _ in 0..2 {
+        let opts = e.opts(false);
+        let report = collect_garbage(&mut e.conn, &opts).unwrap();
+        assert!(report.errors.is_empty());
+        assert!(kept.iter().all(|f| f.exists()));
+        assert!(!deleted.iter().any(|f| f.exists()));
+        let row: Row = diesel::sql_query("SELECT stored_bytes FROM accounts")
+            .get_result(&mut e.conn)
+            .unwrap();
+        assert_eq!(row.stored_bytes, 2 * 1024);
+    }
+}

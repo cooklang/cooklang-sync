@@ -13,9 +13,20 @@ const MAX_POLL_SECONDS: u64 = 55;
 /// made while it was downloading or offline ends its next poll at once.
 const FORGET_AFTER: Duration = Duration::from_secs(60 * 60);
 
+/// How many devices of one user are remembered. Some apps make up a new uuid
+/// for every poll, so one phone can be about 60 of them.
+const MAX_DEVICES: usize = 100;
+
+/// Clients send 36 characters, and cook.md 40.
+pub(crate) const MAX_UUID_LEN: usize = 64;
+
+/// How often the devices of users who no longer poll are looked through.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 /// The devices that poll for changes, by user.
 pub(crate) struct ActiveClients {
     users: HashMap<i32, HashMap<String, Device>>,
+    last_sweep: Instant,
 }
 
 struct Device {
@@ -38,11 +49,16 @@ impl Device {
     fn is_polling(&self) -> bool {
         self.changes.receiver_count() > 1 // `told` is one
     }
+
+    fn is_remembered(&self, now: Instant) -> bool {
+        self.is_polling() || now.duration_since(self.last_poll) < FORGET_AFTER
+    }
 }
 
 pub(crate) fn init() -> Mutex<ActiveClients> {
     Mutex::new(ActiveClients {
         users: HashMap::new(),
+        last_sweep: Instant::now(),
     })
 }
 
@@ -50,22 +66,33 @@ impl ActiveClients {
     /// Starts a poll. The receiver changes when there is something the device
     /// was not told about, which may be the case already. Every poll gets its
     /// own, so two polls of one device can't take each other's wake-up.
+    ///
+    /// `None` if the user has too many devices polling at once. Making room by
+    /// ending another poll would only make that device ask again.
     pub(crate) fn register(
         &mut self,
         user_id: i32,
         uuid: &str,
         now: Instant,
-    ) -> watch::Receiver<()> {
+    ) -> Option<watch::Receiver<()>> {
         self.forget_idle(now);
 
-        let device = self
-            .users
-            .entry(user_id)
-            .or_default()
+        let devices = self.users.entry(user_id).or_default();
+        devices.retain(|_, device| device.is_remembered(now));
+        if devices.len() >= MAX_DEVICES && !devices.contains_key(uuid) {
+            let oldest = devices
+                .iter()
+                .filter(|(_, device)| !device.is_polling())
+                .min_by_key(|(_, device)| device.last_poll)
+                .map(|(uuid, _)| uuid.clone())?;
+            devices.remove(&oldest);
+        }
+
+        let device = devices
             .entry(uuid.to_string())
             .or_insert_with(|| Device::new(now));
         device.last_poll = now;
-        device.told.clone()
+        Some(device.told.clone())
     }
 
     /// Records that a poll of this device is returning because of a change.
@@ -86,10 +113,12 @@ impl ActiveClients {
     }
 
     fn forget_idle(&mut self, now: Instant) {
+        if now.duration_since(self.last_sweep) < SWEEP_EVERY {
+            return;
+        }
+        self.last_sweep = now;
         self.users.retain(|_, devices| {
-            devices.retain(|_, device| {
-                device.is_polling() || now.duration_since(device.last_poll) < FORGET_AFTER
-            });
+            devices.retain(|_, device| device.is_remembered(now));
             !devices.is_empty()
         });
     }
@@ -112,9 +141,9 @@ mod tests {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
         let now = Instant::now();
-        let sender = clients.register(1, "sender", now);
-        let receiver = clients.register(1, "receiver", now);
-        let receiver_again = clients.register(1, "receiver", now);
+        let sender = clients.register(1, "sender", now).unwrap();
+        let receiver = clients.register(1, "receiver", now).unwrap();
+        let receiver_again = clients.register(1, "receiver", now).unwrap();
 
         clients.notify(1, "sender");
 
@@ -128,8 +157,8 @@ mod tests {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
         let now = Instant::now();
-        let mine = clients.register(1, "abc", now);
-        let theirs = clients.register(2, "abc", now);
+        let mine = clients.register(1, "abc", now).unwrap();
+        let theirs = clients.register(2, "abc", now).unwrap();
 
         clients.notify(1, "sender");
 
@@ -142,13 +171,13 @@ mod tests {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
         let now = Instant::now();
-        drop(clients.register(1, "abc", now));
+        drop(clients.register(1, "abc", now).unwrap());
 
         clients.notify(1, "sender");
-        assert!(is_woken(&clients.register(1, "abc", now)));
+        assert!(is_woken(&clients.register(1, "abc", now).unwrap()));
 
         clients.told(1, "abc");
-        assert!(!is_woken(&clients.register(1, "abc", now)));
+        assert!(!is_woken(&clients.register(1, "abc", now).unwrap()));
     }
 
     #[test]
@@ -156,14 +185,39 @@ mod tests {
         let mutex = init();
         let mut clients = mutex.lock().unwrap();
         let start = Instant::now();
-        drop(clients.register(1, "idle", start));
-        let polling = clients.register(2, "polling", start);
+        drop(clients.register(1, "idle", start).unwrap());
+        let polling = clients.register(2, "polling", start).unwrap();
 
-        clients.register(3, "other", start + FORGET_AFTER);
+        clients.register(3, "other", start + FORGET_AFTER).unwrap();
 
         assert!(!clients.users.contains_key(&1));
         clients.notify(2, "sender");
         assert!(is_woken(&polling));
+    }
+
+    #[test]
+    fn a_user_has_only_so_many_devices_and_polling_ones_stay() {
+        let mutex = init();
+        let mut clients = mutex.lock().unwrap();
+        let now = Instant::now();
+        let polling = clients.register(1, "polling", now).unwrap();
+        for i in 0..500 {
+            let at = now + Duration::from_millis(i);
+            drop(clients.register(1, &i.to_string(), at).unwrap());
+        }
+
+        let devices = &clients.users[&1];
+        assert_eq!(devices.len(), MAX_DEVICES);
+        assert!(devices.contains_key("499") && !devices.contains_key("0"));
+        clients.notify(1, "sender");
+        assert!(is_woken(&polling));
+
+        // All of them polling: the next one is told so, and none is ended.
+        let polls: Vec<_> = (0..MAX_DEVICES)
+            .map(|i| clients.register(2, &i.to_string(), now).unwrap())
+            .collect();
+        assert!(clients.register(2, "one more", now).is_none());
+        assert!(polls.iter().all(|poll| !is_woken(poll)));
     }
 
     #[test]

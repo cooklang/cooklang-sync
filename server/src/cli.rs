@@ -17,7 +17,18 @@ pub(crate) fn connect() -> Result<DbConnection, ExitCode> {
             return Err(ExitCode::FAILURE);
         }
     };
-    DbConnection::establish(&url).map_err(|_| {
+    let connect = || -> Result<DbConnection, Box<dyn std::error::Error>> {
+        #[allow(unused_mut)]
+        let mut conn = DbConnection::establish(&url)?;
+        // The server may be writing.
+        #[cfg(feature = "database_sqlite")]
+        diesel::connection::SimpleConnection::batch_execute(
+            &mut conn,
+            "PRAGMA busy_timeout = 10000",
+        )?;
+        Ok(conn)
+    };
+    connect().map_err(|_| {
         eprintln!("cannot connect to the database at databases.metadata.url (check the URL and that the database is reachable)");
         ExitCode::FAILURE
     })

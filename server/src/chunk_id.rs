@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,8 +18,8 @@ const BINARY_ID_LEN: usize = 32;
 /// A `ChunkId` can only be constructed from a validated string (see
 /// [`ChunkId::parse`]): either empty (the "empty chunk" marker) or 1..=64
 /// ASCII alphanumeric characters. This guarantees that
-/// [`ChunkId::relative_path`] (which [`ChunkId::file_path`] builds on) can
-/// never escape the upload directory.
+/// [`ChunkId::relative_path`] and the paths in `storage` can never escape the
+/// upload directory.
 #[derive(UriDisplayPath, PartialEq, Debug, Clone)]
 pub struct ChunkId<'a>(Cow<'a, str>);
 
@@ -65,7 +64,7 @@ impl<'a> ChunkId<'a> {
         is_valid_chunk_id(id).then_some(ChunkId(Cow::Borrowed(id)))
     }
 
-    /// Returns the path of this chunk relative to the upload directory.
+    /// Where this chunk is in the tree that accounts share (see `storage`).
     pub fn relative_path(&self) -> PathBuf {
         let id_str = self.id();
 
@@ -88,12 +87,6 @@ impl<'a> ChunkId<'a> {
         );
 
         relative
-    }
-
-    /// Returns the path to the chunk in `upload/` corresponding to this ID.
-    pub fn file_path(&self) -> PathBuf {
-        let root = env::var("UPLOAD_DIR").unwrap_or(String::from("./upload"));
-        Path::new(&root).join(self.relative_path())
     }
 
     pub fn id(&self) -> &str {
@@ -121,26 +114,6 @@ impl<'a> ChunkId<'a> {
             let _ = write!(hex, "{byte:02x}");
         }
         hex.starts_with(id)
-    }
-
-    /// Returns whether the chunk is already stored on the server.
-    ///
-    /// A present chunk that is older than [`REFERENCE_REFRESH`] has its mtime
-    /// bumped, because this is called when a commit references the chunk and
-    /// garbage collection treats recently touched chunks as in use. A chunk
-    /// whose mtime cannot be refreshed is reported missing, so the client
-    /// re-uploads it (which rewrites it with a fresh mtime); the commit itself
-    /// never fails because of this.
-    pub fn is_present(&self) -> bool {
-        if self.is_empty() {
-            return true;
-        }
-
-        let path = self.file_path();
-        match std::fs::metadata(&path) {
-            Ok(meta) => refresh_mtime(&path, &meta),
-            Err(_) => false,
-        }
     }
 }
 
@@ -193,15 +166,6 @@ mod tests {
             assert!(ChunkId::parse(bad).is_none(), "accepted {bad:?}");
         }
         assert!(ChunkId::parse(&"a".repeat(65)).is_none());
-    }
-
-    #[test]
-    fn file_path_stays_under_root() {
-        let id = ChunkId::parse("abcdef").unwrap();
-        let p = id.file_path();
-        assert!(p.ends_with("a/b/abcdef"));
-        let short = ChunkId::parse("z").unwrap();
-        assert!(short.file_path().ends_with("null/z"));
     }
 
     #[test]

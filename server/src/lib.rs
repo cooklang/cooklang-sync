@@ -13,8 +13,12 @@ mod chunk_id;
 pub mod chunks;
 mod cli;
 pub mod gc;
+mod in_time;
 pub mod metadata;
+pub mod migrate;
 pub mod prune;
+mod quota;
+mod storage;
 
 pub fn create_server() -> rocket::Rocket<rocket::Build> {
     rocket::build()

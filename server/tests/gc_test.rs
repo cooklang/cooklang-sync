@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use cooklang_sync_server::gc::{collect_garbage, DbConnection, GcOptions};
 use diesel::{Connection, RunQueryDsl};
+use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 
+const MIGRATIONS: EmbeddedMigrations = embed_migrations!("src/metadata/migrations/sqlite");
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Env {
@@ -21,25 +23,7 @@ fn env() -> Env {
     let db = tempfile::TempDir::new().unwrap();
     let url = db.path().join("server.sqlite3");
     let mut conn = DbConnection::establish(url.to_str().unwrap()).unwrap();
-    diesel::sql_query(
-        "CREATE TABLE file_records (
-           id INTEGER PRIMARY KEY NOT NULL,
-           user_id INTEGER NOT NULL,
-           path VARCHAR NOT NULL,
-           deleted BOOL DEFAULT 0 NOT NULL,
-           chunk_ids VARCHAR NOT NULL)",
-    )
-    .execute(&mut conn)
-    .unwrap();
-    diesel::sql_query(
-        "CREATE TABLE chunk_usage (
-           user_id INTEGER NOT NULL,
-           chunk_id VARCHAR NOT NULL,
-           size BIGINT NOT NULL,
-           PRIMARY KEY (user_id, chunk_id))",
-    )
-    .execute(&mut conn)
-    .unwrap();
+    conn.run_pending_migrations(MIGRATIONS).unwrap();
     Env {
         conn,
         upload: tempfile::TempDir::new().unwrap(),
@@ -263,37 +247,99 @@ fn refuses_to_delete_when_no_record_references_a_chunk() {
 }
 
 #[test]
-fn deleted_chunks_no_longer_count_against_a_quota() {
+fn an_accounts_folder_is_kept_by_its_own_records_only() {
     #[derive(diesel::QueryableByName)]
     struct Row {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        chunk_id: String,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        stored_bytes: i64,
     }
 
     let mut e = env();
     e.record(1, "a.cook", false, "aakept");
-    e.chunk("aakept", 2 * DAY);
-    e.chunk("orphan", 2 * DAY);
+    e.record(2, "a.cook", false, "bbonly2,ccdamaged");
+    // Counted wrong on purpose: what is there is counted again.
     diesel::sql_query(
-        "INSERT INTO chunk_usage VALUES (1, 'aakept', 1024), (1, 'orphan', 1024), (2, 'orphan', 1024)",
+        "INSERT INTO accounts (user_id, chunks_moved, stored_bytes) \
+         VALUES (1, 1, 99999), (2, 1, 0), (3, 1, 5000)",
     )
     .execute(&mut e.conn)
     .unwrap();
-    let counted = |conn: &mut DbConnection| -> Vec<String> {
-        diesel::sql_query("SELECT chunk_id FROM chunk_usage ORDER BY chunk_id")
-            .load::<Row>(conn)
-            .unwrap()
-            .into_iter()
-            .map(|row| row.chunk_id)
-            .collect()
-    };
+    let old = 2 * DAY;
+    let at = |rel: &str, age| e.file_at(&Path::new("users").join(rel), "x", age);
+    let kept = [
+        at("1/a/aakept", old),
+        at("1/f/fresh", Duration::ZERO),
+        at("2/b/bbonly2", old),
+        at("2/c/ccdamaged.damaged", old),
+        at("1/a/bbmisplaced", old),
+        at("1/a/.upload-x", old),
+    ];
+    // Account 2's record does not keep a chunk account 1 no longer uses, and
+    // neither do records of accounts that are gone.
+    let deleted = [at("1/b/bbonly2", old), at("3/a/aakept", old)];
 
-    let dry_run = e.opts(true);
-    collect_garbage(&mut e.conn, &dry_run).unwrap();
-    assert_eq!(counted(&mut e.conn).len(), 3, "a dry run changes nothing");
+    let opts = e.opts(true);
+    let dry = collect_garbage(&mut e.conn, &opts).unwrap();
+    assert!(deleted.iter().all(|f| f.exists()));
 
     let opts = e.opts(false);
     let report = collect_garbage(&mut e.conn, &opts).unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(counted(&mut e.conn), vec!["aakept"]);
+
+    assert_eq!(report, dry);
+    assert_eq!(report.deleted_ids, vec!["1/bbonly2", "3/aakept"]);
+    assert_eq!(report.skipped_unknown, 2);
+    assert!(kept.iter().all(|f| f.exists()));
+    assert!(!deleted.iter().any(|f| f.exists()));
+    let counted: Vec<i64> = diesel::sql_query("SELECT stored_bytes FROM accounts ORDER BY user_id")
+        .load::<Row>(&mut e.conn)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.stored_bytes)
+        .collect();
+    assert_eq!(counted, vec![2048, 2048, 0]);
+}
+
+#[test]
+fn an_accounts_folder_is_safe_from_a_wrong_database() {
+    let mut e = env();
+    let chunk = e.file_at(Path::new("users/1/a/aaold"), "x", 2 * DAY);
+    let opts = e.opts(false);
+    assert!(collect_garbage(&mut e.conn, &opts).is_err());
+    assert!(chunk.exists());
+}
+
+#[test]
+fn accounts_in_the_shared_tree_are_counted_again() {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        stored_bytes: i64,
+    }
+
+    let mut e = env();
+    let big = "a".repeat(64);
+    e.record(1, "a.cook", false, "abone,abboth");
+    e.record(2, "a.cook", false, &format!("abboth,{big},gone"));
+    for id in ["abone", "abboth", "abunused"] {
+        e.chunk(id, 2 * DAY);
+    }
+    let path = e.chunk(&big, 2 * DAY);
+    fs::write(path, vec![0; 5000]).unwrap();
+    diesel::sql_query(
+        "INSERT INTO accounts (user_id, stored_bytes) VALUES (1, 77), (2, 0), (3, 9)",
+    )
+    .execute(&mut e.conn)
+    .unwrap();
+    let mut counted = |dry_run| -> Vec<i64> {
+        let opts = e.opts(dry_run);
+        collect_garbage(&mut e.conn, &opts).unwrap();
+        diesel::sql_query("SELECT stored_bytes FROM accounts ORDER BY user_id")
+            .load::<Row>(&mut e.conn)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.stored_bytes)
+            .collect()
+    };
+    assert_eq!(counted(true), vec![77, 0, 9]);
+    assert_eq!(counted(false), vec![2048, 1024 + 5000, 0]);
 }

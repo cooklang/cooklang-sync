@@ -1,29 +1,30 @@
+use multer::bytes::Bytes;
 use multer::Multipart;
 use rocket::data::{Data, Limits};
 use rocket::fairing::AdHoc;
 use rocket::response::content::RawText;
-use rocket::tokio::fs;
 
 use rocket::async_stream::stream;
 
 use rocket::futures::Stream;
 use rocket::http::{ContentType, Header, Status};
 use rocket::tokio::fs::File;
+use rocket::tokio::time::timeout;
 
 use crate::auth::EntitledUser;
 use crate::chunk_id::ChunkId;
+use crate::in_time::{InTime, BODY_TIMEOUT};
 use crate::metadata::db::LazyDb;
+use crate::{quota, storage};
 
-mod quota;
 mod request;
 mod response;
 mod store;
 
 use crate::chunks::request::RawContentType;
 
-/// Stores chunks other uploads and downloads share, so nothing a client sends
-/// is trusted: content is only stored under the id it hashes to, and a chunk
-/// that is stored intact is never replaced (see `store`).
+/// Content is only stored under the id it hashes to, and a chunk that is stored
+/// intact is never replaced (see `store`).
 #[post("/upload", format = "multipart/form-data", data = "<upload>")]
 async fn upload_chunks(
     user: EntitledUser,
@@ -32,37 +33,16 @@ async fn upload_chunks(
     db: LazyDb<'_>,
     upload: Data<'_>,
 ) -> Result<(), Status> {
+    let _slot = storage::upload_slot(user.id).await?;
     let boundary = multer::parse_boundary(content_type.0).map_err(|_| Status::BadRequest)?;
     let limit = limits.get("data-form").unwrap_or(Limits::DATA_FORM);
     let upload_stream = upload.open(limit);
     let mut multipart = Multipart::new(tokio_util::io::ReaderStream::new(upload_stream), boundary);
 
     let mut received = Vec::new();
-    let mut outcome = Ok(());
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let chunk_id = match field.name().and_then(ChunkId::parse) {
-            Some(id) => id.id().to_owned(),
-            None => {
-                warn!("rejecting chunk upload with invalid chunk id");
-                outcome = Err(Status::BadRequest);
-                break;
-            }
-        };
-
-        if chunk_id.is_empty() {
-            continue;
-        }
-
-        match field.bytes().await {
-            Ok(content) => received.push((chunk_id, content)),
-            Err(e) => {
-                error!("Error reading chunk {:?}", e);
-                outcome = Err(Status::BadRequest);
-                break;
-            }
-        }
-    }
+    let outcome = timeout(BODY_TIMEOUT, receive(&mut multipart, &mut received))
+        .await
+        .unwrap_or(Err(Status::RequestTimeout));
 
     // What arrived whole is kept even if the rest did not. A first sync can
     // send more than fits in one request, and gets through because every
@@ -71,16 +51,41 @@ async fn upload_chunks(
     outcome
 }
 
-/// Downloads chunk from a storage
-// TODO batch download
-// TODO does it need to check that user can access chunk?
-#[get("/<id>")]
-async fn retrieve(_user: EntitledUser, id: ChunkId<'_>) -> Option<RawText<File>> {
-    if id.is_empty() {
-        None
-    } else {
-        File::open(id.file_path()).await.map(RawText).ok()
+/// Reads the chunks of an upload into `received`, until one is not readable.
+async fn receive(
+    multipart: &mut Multipart<'_>,
+    received: &mut Vec<(String, Bytes)>,
+) -> Result<(), Status> {
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let Some(id) = field.name().and_then(ChunkId::parse) else {
+            warn!("rejecting chunk upload with invalid chunk id");
+            return Err(Status::BadRequest);
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let id = id.id().to_owned();
+
+        let content = field.bytes().await.map_err(|e| {
+            error!("Error reading chunk {:?}", e);
+            Status::BadRequest
+        })?;
+        received.push((id, content));
     }
+    Ok(())
+}
+
+/// Downloads one of the account's chunks
+#[get("/<id>")]
+async fn retrieve(
+    user: EntitledUser,
+    db: LazyDb<'_>,
+    id: ChunkId<'_>,
+) -> Result<RawText<File>, Status> {
+    let stored = storage::open(user.id, &db).await?;
+    let path = stored.readable(&id).ok_or(Status::NotFound)?;
+    let file = File::open(path).await.map_err(|_| Status::NotFound)?;
+    Ok(RawText(file))
 }
 
 use rocket::form::Form;
@@ -114,29 +119,34 @@ struct ChunkIds<'a>(Vec<ChunkId<'a>>);
     format = "application/x-www-form-urlencoded",
     data = "<chunk_ids>"
 )]
-async fn download_chunks(
-    _user: EntitledUser,
-    chunk_ids: Form<ChunkIds<'_>>,
-) -> Result<MultipartStream<impl Stream<Item = MultipartSection<'_>>>, Status> {
-    let cloned_chunk_ids: Vec<_> = chunk_ids
-        .0
-        .iter()
-        .map(|chunk_id| (chunk_id.id().to_string(), chunk_id.file_path()))
-        .collect();
+async fn download_chunks<'r>(
+    user: EntitledUser,
+    db: LazyDb<'_>,
+    chunk_ids: InTime<Form<ChunkIds<'r>>>,
+) -> Result<MultipartStream<impl Stream<Item = MultipartSection<'r>>>, Status> {
+    let ids: Vec<String> = chunk_ids.0 .0.iter().map(|c| c.id().to_owned()).collect();
+    let stored = storage::open(user.id, &db).await?;
 
     // A chunk can be gone, e.g. garbage-collected after the client listed a
     // record that has since been superseded and pruned by prune-versions.
     // Failing the whole batch makes the client retry, and its next list
     // returns the newer record.
-    for (id, path) in &cloned_chunk_ids {
-        if !fs::try_exists(path).await.unwrap_or(false) {
-            warn!("download of missing chunk {:?}", id);
-            return Err(Status::NotFound);
-        }
-    }
+    let files = storage::blocking(move || {
+        ids.into_iter()
+            .map(|id| {
+                let path = ChunkId::parse(&id).and_then(|c| stored.readable(&c));
+                path.map(|path| (id.clone(), path)).ok_or(id)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await?
+    .map_err(|id| {
+        warn!("download of missing chunk {:?}", id);
+        Status::NotFound
+    })?;
 
     Ok(MultipartStream::new_random(stream! {
-        for (id, file_path) in cloned_chunk_ids {
+        for (id, file_path) in files {
             // Removed after the check above. Ending the response here would
             // look complete to the client, so fail the body instead: the
             // section below errors on read and the connection is aborted.
@@ -164,16 +174,13 @@ pub fn stage() -> AdHoc {
             "sync_entitlement_enforcement_mode={}",
             crate::auth::current_mode_name()
         );
-        info!("sync_storage_quota_bytes={:?}", quota::limit());
+        info!("sync_user_folders={}", storage::moves_accounts());
+        info!("sync_storage_quota_bytes={:?}", quota::chunk_limit());
+        info!("sync_records_quota_bytes={:?}", quota::record_limit());
 
-        rocket.register("/", crate::catchers::catchers()).mount(
-            "/chunks",
-            routes![
-                upload_chunks,
-                retrieve,
-                download_chunks
-            ],
-        )
+        rocket
+            .register("/", crate::catchers::catchers())
+            .mount("/chunks", routes![upload_chunks, retrieve, download_chunks])
     })
 }
 

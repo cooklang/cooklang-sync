@@ -1,12 +1,14 @@
 //! Garbage collection of chunk files.
 //!
-//! A chunk is needed while any file record references it: every record is a
-//! version of a file that can be restored. Everything else in the upload dir
-//! that is a chunk file and older than `min_age` is deleted.
+//! A chunk in an account's folder is needed while a file record of that
+//! account references it: every record is a version of a file that can be
+//! restored. One in the tree that accounts share is needed while any record
+//! does. Every other chunk file in the upload dir that is older
+//! than `min_age` is deleted.
 //! `min_age` protects uploads whose commit has not landed yet: clients upload
 //! chunks first and commit right after.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -15,8 +17,13 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use crate::chunk_id::{ChunkId, REFERENCE_REFRESH};
-use crate::metadata::db::{for_each_referenced_chunk_ids, release_chunk};
 pub use crate::metadata::db::DbConnection;
+use crate::metadata::db::{
+    accounts_in_shared_tree, add_ids, chunk_ids_of, correct_storage, for_each_referenced_chunk_ids,
+    has_accounts, has_references, release_storage, stored_bytes,
+};
+use crate::quota;
+use crate::storage::{self, UserChunks, USERS_DIR};
 
 /// Chunks younger than this are never deleted by default.
 pub const DEFAULT_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -43,7 +50,8 @@ pub struct GcReport {
     /// Chunk files deleted (or that would be, in a dry run).
     pub deleted: u64,
     pub bytes_freed: u64,
-    /// Ids of the deleted chunks, sorted.
+    /// The deleted chunks, sorted: `<user id>/<chunk id>` in an account's
+    /// folder, only the id in the shared tree.
     pub deleted_ids: Vec<String>,
     /// Per-file I/O errors; the run carries on past them.
     pub errors: Vec<String>,
@@ -79,13 +87,7 @@ impl From<diesel::result::Error> for GcError {
 
 fn referenced_set(conn: &mut DbConnection) -> Result<HashSet<String>, GcError> {
     let mut referenced = HashSet::new();
-    for_each_referenced_chunk_ids(conn, |ids| {
-        referenced.extend(
-            ids.split(',')
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
-        );
-    })?;
+    for_each_referenced_chunk_ids(conn, |ids| add_ids(&mut referenced, ids))?;
     Ok(referenced)
 }
 
@@ -99,6 +101,8 @@ fn is_young(meta: &fs::Metadata, now: SystemTime, min_age: Duration) -> bool {
 
 struct Candidate {
     id: String,
+    /// How the report names it.
+    label: String,
     path: PathBuf,
     len: u64,
 }
@@ -110,6 +114,8 @@ struct Scan<'a> {
     now: SystemTime,
     report: GcReport,
     candidates: Vec<Candidate>,
+    /// What each chunk that is kept counts for.
+    kept: HashMap<String, i64>,
 }
 
 impl Scan<'_> {
@@ -133,6 +139,10 @@ impl Scan<'_> {
                     continue;
                 }
             };
+
+            if depth == 0 && entry.file_name() == USERS_DIR {
+                continue;
+            }
 
             if meta.is_dir() && depth < 2 {
                 let name = entry.file_name();
@@ -173,17 +183,19 @@ impl Scan<'_> {
 
         self.report.scanned += 1;
 
-        if self.referenced.contains(&id) {
-            self.report.kept_referenced += 1;
-            return;
-        }
-
-        if is_young(meta, self.now, self.min_age) {
-            self.report.kept_young += 1;
+        let referenced = self.referenced.contains(&id);
+        if referenced || is_young(meta, self.now, self.min_age) {
+            if referenced {
+                self.report.kept_referenced += 1;
+            } else {
+                self.report.kept_young += 1;
+            }
+            self.kept.insert(id, quota::charge(meta.len()));
             return;
         }
 
         self.candidates.push(Candidate {
+            label: id.clone(),
             id,
             path,
             len: meta.len(),
@@ -199,14 +211,134 @@ impl Scan<'_> {
 /// than `opts.min_age`. Fails only if the database or the upload dir itself
 /// cannot be read; per-file errors are collected in the report.
 pub fn collect_garbage(conn: &mut DbConnection, opts: &GcOptions) -> Result<GcReport, GcError> {
-    let (report, candidates) = scan(conn, opts)?;
-    sweep(conn, opts, report, candidates)
+    // Read before the files are: an upload meanwhile changes the count.
+    let counted = if !opts.dry_run && has_accounts(conn)? {
+        accounts_in_shared_tree(conn)?
+    } else {
+        Vec::new()
+    };
+    let (mut report, candidates, kept) = scan(conn, opts)?;
+    if !candidates.is_empty() {
+        // A commit may have referenced a candidate while the scan ran.
+        let referenced = referenced_set(conn)?;
+        if referenced.is_empty() {
+            return Err(GcError::NoReferences);
+        }
+        sweep(opts, &mut report, candidates, &referenced);
+    }
+    if report.errors.is_empty() {
+        recount(conn, counted, &kept)?;
+    }
+    drop(kept);
+
+    let accounts = storage::accounts(&opts.upload_dir)
+        .map_err(|e| GcError::Io(opts.upload_dir.join(USERS_DIR), e))?;
+    for user_id in accounts {
+        collect_account(conn, opts, user_id, &mut report)?;
+    }
+
+    report.deleted_ids.sort();
+    Ok(report)
+}
+
+/// Counts again what the accounts in the shared tree store. A file there does
+/// not say who uploaded it, so each account counts for the chunks that its
+/// records use, as it will in a folder of its own.
+fn recount(
+    conn: &mut DbConnection,
+    counted: Vec<(i32, i64)>,
+    kept: &HashMap<String, i64>,
+) -> Result<(), GcError> {
+    for (user_id, was) in counted {
+        let ids = chunk_ids_of(conn, user_id)?;
+        let is = ids.iter().filter_map(|id| kept.get(id)).sum();
+        if is != was {
+            // Not if something was uploaded meanwhile. The next run can.
+            correct_storage(conn, user_id, was, is)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collects garbage in one account's folder, and counts again what is in it.
+fn collect_account(
+    conn: &mut DbConnection,
+    opts: &GcOptions,
+    user_id: i32,
+    report: &mut GcReport,
+) -> Result<(), GcError> {
+    let counted = stored_bytes(conn, user_id)?;
+    let referenced = chunk_ids_of(conn, user_id)?;
+    let chunks = UserChunks::new(&opts.upload_dir, user_id);
+    let files = storage::list(&chunks).map_err(|e| GcError::Io(chunks.dir().into(), e))?;
+
+    let now = SystemTime::now();
+    let mut total = 0;
+    let mut complete = true;
+    let mut candidates = Vec::new();
+    for file in files {
+        let file = match file {
+            Ok(file) => file,
+            Err(e) => {
+                complete = false;
+                report
+                    .errors
+                    .push(format!("{}: {e}", chunks.dir().display()));
+                continue;
+            }
+        };
+        let Some((id, path)) = file.chunk else {
+            report.skipped_unknown += 1;
+            continue;
+        };
+        report.scanned += 1;
+        total += quota::charge(file.meta.len());
+        if referenced.contains(&id) {
+            report.kept_referenced += 1;
+        } else if is_young(&file.meta, now, opts.min_age) {
+            report.kept_young += 1;
+        } else {
+            candidates.push(Candidate {
+                label: format!("{user_id}/{id}"),
+                id,
+                path,
+                len: file.meta.len(),
+            });
+        }
+    }
+
+    let mut freed = 0;
+    if !candidates.is_empty() {
+        if !has_references(conn)? {
+            return Err(GcError::NoReferences);
+        }
+        // A commit may have referenced a candidate while the scan ran.
+        let referenced = chunk_ids_of(conn, user_id)?;
+        freed = sweep(opts, report, candidates, &referenced);
+    }
+
+    if opts.dry_run {
+        return Ok(());
+    }
+    if let Some(counted) = counted {
+        // Not if something was uploaded meanwhile: that may be missing from
+        // `total`. The next run gets another chance to count.
+        let corrected = complete && correct_storage(conn, user_id, counted, total - freed)?;
+        if !corrected {
+            release_storage(conn, user_id, freed)?;
+        }
+    }
+    Ok(())
 }
 
 /// Walks the upload dir against the current referenced set and returns the
-/// deletion candidates. The set is dropped on return, so only one is in
+/// deletion candidates, and what the other chunks count for. The set is dropped on return, so only one is in
 /// memory at a time.
-fn scan(conn: &mut DbConnection, opts: &GcOptions) -> Result<(GcReport, Vec<Candidate>), GcError> {
+#[allow(clippy::type_complexity)]
+fn scan(
+    conn: &mut DbConnection,
+    opts: &GcOptions,
+) -> Result<(GcReport, Vec<Candidate>, HashMap<String, i64>), GcError> {
     let referenced = referenced_set(conn)?;
     let mut scan = Scan {
         root: &opts.upload_dir,
@@ -215,25 +347,22 @@ fn scan(conn: &mut DbConnection, opts: &GcOptions) -> Result<(GcReport, Vec<Cand
         now: SystemTime::now(),
         report: GcReport::default(),
         candidates: Vec::new(),
+        kept: HashMap::new(),
     };
     scan.walk(Path::new(""), 0)
         .map_err(|e| GcError::Io(opts.upload_dir.clone(), e))?;
-    Ok((scan.report, scan.candidates))
+    Ok((scan.report, scan.candidates, scan.kept))
 }
 
-/// Deletes the candidates that are still unreferenced and untouched.
+/// Deletes the candidates that are still unreferenced and untouched. Returns
+/// what they counted for.
 fn sweep(
-    conn: &mut DbConnection,
     opts: &GcOptions,
-    mut report: GcReport,
+    report: &mut GcReport,
     candidates: Vec<Candidate>,
-) -> Result<GcReport, GcError> {
-    // A commit may have referenced a candidate while the scan ran.
-    let referenced = referenced_set(conn)?;
-    if referenced.is_empty() && !candidates.is_empty() {
-        return Err(GcError::NoReferences);
-    }
-
+    referenced: &HashSet<String>,
+) -> i64 {
+    let mut freed = 0;
     for candidate in candidates {
         if referenced.contains(&candidate.id) {
             // Counted as referenced even though it was not at scan time.
@@ -263,9 +392,6 @@ fn sweep(
         }
 
         if !opts.dry_run {
-            // The uploaders get the space back. Before the file goes: if this
-            // run stops in between, the next one still finds the file.
-            release_chunk(conn, &candidate.id)?;
             match fs::remove_file(&candidate.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -280,11 +406,10 @@ fn sweep(
 
         report.deleted += 1;
         report.bytes_freed += candidate.len;
-        report.deleted_ids.push(candidate.id);
+        report.deleted_ids.push(candidate.label);
+        freed += quota::charge(candidate.len);
     }
-
-    report.deleted_ids.sort();
-    Ok(report)
+    freed
 }
 
 const USAGE: &str = "\
@@ -344,8 +469,7 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let upload_dir = PathBuf::from(std::env::var("UPLOAD_DIR").unwrap_or("./upload".into()));
-    let opts = match parse_args(&args, upload_dir) {
+    let opts = match parse_args(&args, storage::upload_dir()) {
         Ok(opts) => opts,
         Err(msg) => {
             eprintln!("{msg}\n\n{USAGE}");
@@ -445,7 +569,7 @@ mod cli_tests {
 #[cfg(all(test, feature = "database_sqlite"))]
 mod tests {
     use super::*;
-    use crate::metadata::db::insert_new_record;
+    use crate::metadata::db::{insert_new_record, mark_moved};
     use crate::metadata::middleware::MIGRATIONS;
     use crate::metadata::models::NewFileRecord;
     use diesel::Connection;
@@ -495,17 +619,21 @@ mod tests {
         path
     }
 
+    fn insert(e: &mut Env, user_id: i32, chunk_ids: &str) {
+        mark_moved(&mut e.conn, user_id, 0).unwrap();
+        let record = NewFileRecord {
+            user_id,
+            chunk_ids: chunk_ids.into(),
+            deleted: false,
+            path: "a.cook".into(),
+        };
+        insert_new_record(&mut e.conn, record, None)
+            .unwrap()
+            .unwrap();
+    }
+
     fn insert_unrelated(e: &mut Env) {
-        insert_new_record(
-            &mut e.conn,
-            NewFileRecord {
-                user_id: 99,
-                chunk_ids: "unrelated".into(),
-                deleted: false,
-                path: "unrelated.cook".into(),
-            },
-        )
-        .unwrap();
+        insert(e, 99, "unrelated");
     }
 
     #[test]
@@ -513,21 +641,13 @@ mod tests {
         let mut e = env();
         let path = old_chunk(&e);
 
-        let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
+        let (mut report, candidates, _) = scan(&mut e.conn, &e.opts).unwrap();
         assert_eq!(candidates.len(), 1);
 
-        insert_new_record(
-            &mut e.conn,
-            NewFileRecord {
-                user_id: 1,
-                chunk_ids: "abchunk".into(),
-                deleted: false,
-                path: "a.cook".into(),
-            },
-        )
-        .unwrap();
+        insert(&mut e, 1, "abchunk");
 
-        let report = sweep(&mut e.conn, &e.opts, report, candidates).unwrap();
+        let referenced = referenced_set(&mut e.conn).unwrap();
+        sweep(&e.opts, &mut report, candidates, &referenced);
         assert!(path.exists());
         assert!(report.deleted_ids.is_empty());
         assert_eq!(report.deleted, 0);
@@ -540,12 +660,13 @@ mod tests {
         insert_unrelated(&mut e);
         let path = old_chunk(&e);
 
-        let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
+        let (mut report, candidates, _) = scan(&mut e.conn, &e.opts).unwrap();
         assert_eq!(candidates.len(), 1);
 
         set_age(&path, Duration::ZERO);
 
-        let report = sweep(&mut e.conn, &e.opts, report, candidates).unwrap();
+        let referenced = referenced_set(&mut e.conn).unwrap();
+        sweep(&e.opts, &mut report, candidates, &referenced);
         assert!(path.exists());
         assert_eq!(report.deleted, 0);
         assert_eq!(report.kept_young, 1);
@@ -557,12 +678,13 @@ mod tests {
         insert_unrelated(&mut e);
         let path = old_chunk(&e);
 
-        let (report, candidates) = scan(&mut e.conn, &e.opts).unwrap();
+        let (mut report, candidates, _) = scan(&mut e.conn, &e.opts).unwrap();
         assert_eq!(candidates.len(), 1);
 
         fs::remove_file(&path).unwrap();
 
-        let report = sweep(&mut e.conn, &e.opts, report, candidates).unwrap();
+        let referenced = referenced_set(&mut e.conn).unwrap();
+        sweep(&e.opts, &mut report, candidates, &referenced);
         assert!(report.errors.is_empty());
         assert_eq!(report.deleted, 0);
         assert!(report.deleted_ids.is_empty());

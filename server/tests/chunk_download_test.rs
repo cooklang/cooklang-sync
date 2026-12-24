@@ -12,6 +12,7 @@ const JWT_SECRET: &str = "chunk-download-test-secret";
 #[test]
 fn download_returns_404_for_missing_chunk_and_streams_present_ones() {
     let upload = tempfile::TempDir::new().unwrap();
+    let db = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(upload.path().join("a/b")).unwrap();
     std::fs::write(upload.path().join("a/b/abpresent"), "hello").unwrap();
     std::env::set_var("UPLOAD_DIR", upload.path());
@@ -30,8 +31,14 @@ fn download_returns_404_for_missing_chunk_and_streams_present_ones() {
     )
     .unwrap();
 
-    let client = Client::tracked(rocket::build().attach(cooklang_sync_server::chunks::stage()))
-        .expect("valid rocket instance");
+    let url = db.path().join("server.sqlite3");
+    let figment = rocket::Config::figment()
+        .merge(("databases.metadata.url", url.to_str().unwrap()))
+        .merge(("databases.metadata.timeout", 10));
+    let rocket = rocket::custom(figment)
+        .attach(cooklang_sync_server::chunks::stage())
+        .attach(cooklang_sync_server::metadata::stage());
+    let client = Client::tracked(rocket).expect("valid rocket instance");
     let download = |body: &str| {
         client
             .post("/chunks/download")

@@ -1,6 +1,6 @@
-use std::convert::From;
+use std::collections::HashSet;
 
-use rocket::form::{Form, FromForm};
+use rocket::form::FromForm;
 
 use super::models::NewFileRecord;
 use crate::chunk_id::ChunkId;
@@ -11,6 +11,9 @@ pub(crate) struct CommitPayload<'r> {
     deleted: bool,
     chunk_ids: &'r str,
 }
+
+/// Longer than any path a client can have a file at.
+const MAX_PATH_BYTES: usize = 4096;
 
 /// Whether a path stays inside the folder a client joins it to. Clients up to
 /// 0.7.0 write to whatever path a record has, so one that leaves the folder
@@ -28,6 +31,7 @@ pub(crate) fn is_safe_path(path: &str) -> bool {
         && start.next().is_none_or(is_separator);
 
     !path.is_empty()
+        && path.len() <= MAX_PATH_BYTES
         && !path.starts_with(is_separator)
         && !is_drive
         && !path.split(is_separator).any(|part| part == "..")
@@ -42,28 +46,43 @@ impl<'a> CommitPayload<'a> {
         self.deleted
     }
 
-    /// Returns chunks referenced by this commit that are not stored yet, or
-    /// `None` if any of the chunk ids is invalid.
-    pub(crate) fn non_local_chunks(&self) -> Option<Vec<ChunkId<'_>>> {
-        let mut missing = Vec::new();
+    /// The chunks of the file, each once, or `None` if the list is not one a
+    /// client sends. The list of a delete or an empty file is empty; inside a
+    /// longer one there are no empty ids.
+    pub(crate) fn chunks(&self) -> Option<Vec<String>> {
+        let mut seen = HashSet::new();
+        let mut chunks = Vec::new();
+        let mut empty = 0;
+
+        if self.deleted {
+            return Some(chunks);
+        }
 
         for c in self.chunk_ids.split(',') {
             let id = ChunkId::parse(c)?;
-            if !id.is_present() {
-                missing.push(id);
+            if id.is_empty() {
+                empty += 1;
+            } else if seen.insert(c) {
+                chunks.push(c.to_owned());
             }
         }
 
-        Some(missing)
+        // Two, not one, to leave room for a separator at either end.
+        (empty <= 2).then_some(chunks)
     }
 }
 
 impl NewFileRecord {
-    pub(crate) fn from_payload_and_user_id(payload: Form<CommitPayload<'_>>, user_id: i32) -> Self {
+    pub(crate) fn from_payload_and_user_id(payload: &CommitPayload<'_>, user_id: i32) -> Self {
         NewFileRecord {
             path: payload.path.into(),
             deleted: payload.deleted,
-            chunk_ids: payload.chunk_ids.into(),
+            // A deleted file has no content, whatever the client says.
+            chunk_ids: if payload.deleted {
+                String::new()
+            } else {
+                payload.chunk_ids.into()
+            },
             user_id,
         }
     }
@@ -72,6 +91,30 @@ impl NewFileRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_list_is_read_as_clients_send_it() {
+        let chunks = |chunk_ids| {
+            CommitPayload {
+                path: "a.cook",
+                deleted: false,
+                chunk_ids,
+            }
+            .chunks()
+        };
+
+        assert_eq!(chunks(""), Some(vec![]));
+        assert_eq!(chunks("a1,b2,a1"), Some(vec!["a1".into(), "b2".into()]));
+        assert_eq!(chunks("a1,"), Some(vec!["a1".into()]));
+        assert_eq!(chunks("a1,,,,b2"), None);
+        assert_eq!(chunks("a1,../x"), None);
+    }
+
+    #[test]
+    fn a_path_can_only_be_so_long() {
+        assert!(is_safe_path(&"x".repeat(4096)));
+        assert!(!is_safe_path(&"x".repeat(4097)));
+    }
 
     #[test]
     fn paths_that_leave_the_folder_are_not_safe() {

@@ -11,19 +11,30 @@
 //! Once a file has more than `keep` versions, the row that starts the next
 //! older one and every row older than it are deleted. The latest row of a
 //! path is never deleted (`list` needs it).
+//!
+//! With `deleted_days`, a file whose latest row is a delete that old loses all
+//! other rows, and can no longer be restored. The delete itself stays, for
+//! devices that have not seen it yet.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 pub use crate::metadata::db::DbConnection;
-use crate::metadata::db::{delete_records, for_each_record_newest_first_per_path};
+use crate::metadata::db::{
+    correct_records, counted_records, date_deletes, delete_records,
+    for_each_record_newest_first_per_path, record_size, unix_time, Doomed,
+};
 use crate::metadata::models::FileRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneOptions {
     /// Versions to keep per `(user_id, path)`, the latest included.
     pub keep: NonZeroU32,
+    /// Forget files that were deleted at least this many days ago.
+    pub deleted_days: Option<NonZeroU32>,
     pub dry_run: bool,
 }
 
@@ -60,6 +71,8 @@ impl From<diesel::result::Error> for PruneError {
 /// newest first within a path.
 struct Planner {
     keep: u32,
+    /// Files deleted at this time or before lose their content.
+    deleted_until: Option<i64>,
     current: Option<(i32, String)>,
     /// `chunk_ids` of the oldest version counted so far in this file.
     content: Option<String>,
@@ -67,8 +80,12 @@ struct Planner {
     /// Set once the file's versions exceed `keep`: this row and every older
     /// one are deleted.
     cut: bool,
+    /// The file was deleted long enough ago.
+    expired: bool,
     report: PruneReport,
-    doomed: Vec<i32>,
+    doomed: Vec<Doomed>,
+    /// What the records of each account count for.
+    sizes: HashMap<i32, i64>,
 }
 
 /// The content of a row, or None for a delete or an emptied file. Matches
@@ -80,20 +97,24 @@ fn content(row: &FileRecord) -> Option<&str> {
 }
 
 impl Planner {
-    fn new(keep: NonZeroU32) -> Self {
+    fn new(keep: NonZeroU32, deleted_until: Option<i64>) -> Self {
         Planner {
             keep: keep.get(),
+            deleted_until,
             current: None,
             content: None,
             versions: 0,
             cut: false,
+            expired: false,
             report: PruneReport::default(),
             doomed: Vec::new(),
+            sizes: HashMap::new(),
         }
     }
 
-    fn row(&mut self, row: FileRecord) {
+    fn row(&mut self, row: FileRecord, created_at: Option<i64>) {
         self.report.rows += 1;
+        *self.sizes.entry(row.user_id).or_default() += record_size(&row.path, &row.chunk_ids);
 
         let same_file = self
             .current
@@ -106,6 +127,18 @@ impl Planner {
             self.content = None;
             self.versions = 0;
             self.cut = false;
+            self.expired = row.deleted
+                && created_at
+                    .zip(self.deleted_until)
+                    .is_some_and(|(at, until)| at <= until);
+            if self.expired {
+                return;
+            }
+        }
+
+        if self.expired && !self.cut {
+            self.cut = true;
+            self.report.files_pruned += 1;
         }
 
         if !self.cut {
@@ -126,43 +159,67 @@ impl Planner {
         }
 
         self.report.rows_deleted += 1;
-        self.doomed.push(row.id);
+        self.doomed.push(Doomed {
+            id: row.id,
+            user_id: row.user_id,
+            size: record_size(&row.path, &row.chunk_ids),
+        });
     }
 }
 
 /// Deletes the rows of all but the newest `opts.keep` versions of every
-/// file. Rows are planned from one streamed read, then deleted in batches; a
+/// file, and those of files deleted long enough ago. Rows are planned from one streamed read, then deleted in batches; a
 /// commit landing meanwhile only adds newer versions, so a planned row stays
 /// beyond the limit.
 pub fn prune_versions(
     conn: &mut DbConnection,
     opts: &PruneOptions,
 ) -> Result<PruneReport, PruneError> {
-    let mut planner = Planner::new(opts.keep);
-    for_each_record_newest_first_per_path(conn, |row| planner.row(row))?;
+    let now = unix_time(SystemTime::now());
+    let deleted_until = opts
+        .deleted_days
+        .map(|days| now - i64::from(days.get()) * 24 * 60 * 60);
+    if !opts.dry_run {
+        date_deletes(conn, now)?;
+    }
+
+    let counted = counted_records(conn)?;
+    let mut planner = Planner::new(opts.keep, deleted_until);
+    for_each_record_newest_first_per_path(conn, |row, created_at| planner.row(row, created_at))?;
 
     if !opts.dry_run {
+        // The count is off if an older server ran in between. Not corrected
+        // if something was committed meanwhile; the next run can.
+        for (user_id, was) in counted {
+            let is = planner.sizes.get(&user_id).copied().unwrap_or(0);
+            if is != was {
+                correct_records(conn, user_id, was, is)?;
+            }
+        }
         delete_records(conn, &planner.doomed)?;
     }
     Ok(planner.report)
 }
 
 const USAGE: &str = "\
-Usage: prune-versions --keep N [--dry-run]
+Usage: prune-versions --keep N [--deleted-days N] [--dry-run]
 
 Deletes file records older than the newest N versions of each file. A version
 is a change of content, as cook.md's history page shows it: unchanged
 re-commits count once, and deletes and emptied files do not count. Run
 gc-chunks afterwards to delete the chunks they used.
 
-  --keep N    versions to keep per file, the latest included (at least 1)
-  --dry-run   report what would be deleted, delete nothing
+  --keep N          versions to keep per file, the latest included (at least 1)
+  --deleted-days N  also forget files deleted at least N days ago (at least 1):
+                    they can no longer be restored
+  --dry-run         report what would be deleted, delete nothing
 
 Database: databases.metadata.url from Rocket.toml / ROCKET_DATABASES.";
 
 /// Parses command-line arguments (without the program name).
 pub fn parse_args(args: &[String]) -> Result<PruneOptions, String> {
     let mut keep = None;
+    let mut deleted_days = None;
     let mut dry_run = false;
 
     let mut args = args.iter();
@@ -177,12 +234,21 @@ pub fn parse_args(args: &[String]) -> Result<PruneOptions, String> {
                     .map_err(|_| "--keep needs a whole number of at least 1")?;
                 keep = Some(n);
             }
+            "--deleted-days" => {
+                let n: NonZeroU32 = args
+                    .next()
+                    .ok_or("--deleted-days needs a value")?
+                    .parse()
+                    .map_err(|_| "--deleted-days needs a whole number of at least 1")?;
+                deleted_days = Some(n);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
     Ok(PruneOptions {
         keep: keep.ok_or("--keep is required")?,
+        deleted_days,
         dry_run,
     })
 }
@@ -251,12 +317,13 @@ mod tests {
                 .cmp(&(b.user_id, &b.path))
                 .then(b.id.cmp(&a.id))
         });
-        let mut planner = Planner::new(NonZeroU32::new(keep).unwrap());
+        let mut planner = Planner::new(NonZeroU32::new(keep).unwrap(), Some(0));
         for row in rows {
-            planner.row(row);
+            planner.row(row, None);
         }
-        planner.doomed.sort();
-        (planner.doomed, planner.report)
+        let mut doomed: Vec<i32> = planner.doomed.iter().map(|d| d.id).collect();
+        doomed.sort();
+        (doomed, planner.report)
     }
 
     #[test]
@@ -274,6 +341,30 @@ mod tests {
         assert_eq!(report.rows, 3);
         assert_eq!(report.files_pruned, 1);
         assert_eq!(report.rows_deleted, 1);
+    }
+
+    #[test]
+    fn a_file_deleted_long_ago_keeps_only_the_delete() {
+        // Newest first, as the planner reads them, with the time of each.
+        let rows = [
+            (rec(3, 1, "gone", true, ""), Some(100)),
+            (rec(2, 1, "gone", false, "c2"), Some(50)),
+            (rec(1, 1, "gone", false, "c1"), None),
+            (rec(5, 1, "recent", true, ""), Some(101)),
+            (rec(4, 1, "recent", false, "c1"), Some(1)),
+            (rec(7, 1, "restored", false, "c1"), Some(60)),
+            (rec(6, 1, "restored", true, ""), Some(1)),
+            (rec(9, 1, "undated", true, ""), None),
+            (rec(8, 1, "undated", false, "c1"), None),
+        ];
+        let mut planner = Planner::new(NonZeroU32::new(5).unwrap(), Some(100));
+        for (row, at) in rows {
+            planner.row(row, at);
+        }
+
+        let doomed: Vec<i32> = planner.doomed.iter().map(|d| d.id).collect();
+        assert_eq!(doomed, vec![2, 1]);
+        assert_eq!(planner.report.files_pruned, 1);
     }
 
     #[test]

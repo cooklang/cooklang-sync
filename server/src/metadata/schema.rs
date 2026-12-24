@@ -7,13 +7,15 @@ diesel::table! {
         path -> Text,
         deleted -> Bool,
         chunk_ids -> Text,
+        created_at -> Nullable<BigInt>,
     }
 }
 
 diesel::table! {
-    chunk_usage (user_id, chunk_id) {
+    accounts (user_id) {
         user_id -> Integer,
-        chunk_id -> Text,
-        size -> BigInt,
+        chunks_moved -> Bool,
+        stored_bytes -> BigInt,
+        record_bytes -> BigInt,
     }
 }

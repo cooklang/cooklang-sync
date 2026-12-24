@@ -3,10 +3,9 @@
 //! that the guard's off/enforce decision really does gate the request
 //! before the handler runs -- over real HTTP, via `rocket::local::blocking`.
 //!
-//! Deliberately uses only `chunks::stage()` (no `metadata::stage()`), since
-//! `chunks` routes touch neither the DB fairing nor the filesystem until
-//! *after* the guard has already let a request through, so these tests need
-//! no sqlite file or migrations.
+//! The catchers come from `chunks::stage()`; `metadata::stage()` is attached
+//! too, because the chunk routes look up the account in the database once the
+//! guard has let a request through.
 
 use std::sync::Mutex;
 
@@ -55,12 +54,18 @@ fn sign(payload: &Value) -> String {
     .unwrap()
 }
 
-/// Builds a `chunks::stage()`-only Rocket instance and runs it through
+/// Builds a Rocket instance on an empty database and runs it through
 /// ignite (which is where the catchers get registered and the startup mode
 /// log line fires). `JWT_SECRET` must already be set by the caller before
 /// this runs, since a request carrying a bearer token reads it.
 fn client() -> Client {
-    let rocket = rocket::build().attach(cooklang_sync_server::chunks::stage());
+    // One connection, because each has an in-memory database of its own.
+    let figment = rocket::Config::figment()
+        .merge(("databases.metadata.url", ":memory:"))
+        .merge(("databases.metadata.pool_size", 1));
+    let rocket = rocket::custom(figment)
+        .attach(cooklang_sync_server::chunks::stage())
+        .attach(cooklang_sync_server::metadata::stage());
     Client::tracked(rocket).expect("valid rocket instance")
 }
 
@@ -131,8 +136,7 @@ fn missing_entitlement_under_off_is_not_blocked_by_the_guard() {
     // "off" never rejects on entitlement grounds, so neither auth-related
     // status should appear here. The guard let the request through to
     // `chunks::retrieve`, which then looks for a chunk file that genuinely
-    // doesn't exist on disk and 404s -- proving the guard's decision
-    // without needing any DB fairing.
+    // doesn't exist on disk and 404s -- proving the guard's decision.
     assert_ne!(response.status(), Status::Unauthorized);
     assert_ne!(response.status(), Status::PaymentRequired);
     assert_eq!(response.status(), Status::NotFound);

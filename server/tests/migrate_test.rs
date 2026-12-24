@@ -101,7 +101,19 @@ impl Env {
     }
 
     fn run(&mut self, back: bool, dry_run: bool) -> MigrateReport {
-        let opts = MigrateOptions { back, dry_run };
+        let opts = MigrateOptions {
+            back,
+            dry_run,
+            ..Default::default()
+        };
+        migrate(&mut self.conn, self.upload.path(), opts, |_| ()).unwrap()
+    }
+
+    fn prepare(&mut self) -> MigrateReport {
+        let opts = MigrateOptions {
+            prepare: true,
+            ..Default::default()
+        };
         migrate(&mut self.conn, self.upload.path(), opts, |_| ()).unwrap()
     }
 
@@ -227,5 +239,53 @@ fn the_job_only_moves_chunks_once_the_setting_is_on() {
     // These get as far as the empty database.
     assert!(!run(&["--dry-run"], "").contains(refused));
     assert!(!run(&["--back"], "").contains(refused));
+    assert!(!run(&["--prepare"], "").contains(refused));
+    assert!(run(&["--prepare", "--back"], "").contains("exclude"));
     assert!(!run(&[], "1").contains(refused));
+}
+
+#[test]
+fn preparing_links_the_chunks_and_moves_nobody() {
+    let mut e = env();
+    e.conn.run_pending_migrations(MIGRATIONS).unwrap();
+    let before = e.accounts();
+
+    let report = e.prepare();
+    assert_eq!((report.moved, report.linked, report.copied), (2, 4, 0));
+    assert!(e.of(1, "eggs").exists() && e.of(2, "milk").exists());
+    assert_eq!(e.accounts(), before);
+    assert_eq!(e.prepare().linked, 0);
+    // Nothing else is left behind.
+    let names = |dir: &Path| -> Vec<_> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    };
+    let users = e.upload.path().join("users");
+    assert_eq!(names(&users).len(), 2);
+    let is_temporary = |n: &std::ffi::OsString| n.to_string_lossy().starts_with(".upload");
+    assert!(!names(e.upload.path()).iter().any(is_temporary));
+
+    // Meanwhile a file is added, and a damaged chunk repaired as an upload
+    // does it: by putting a new file in its place.
+    e.store("new", "new");
+    let sql = "INSERT INTO file_records (user_id, path, deleted, chunk_ids) VALUES (1, 'n', 0, ";
+    e.conn
+        .batch_execute(&format!("{sql}'{}')", id_of("new")))
+        .unwrap();
+    std::fs::remove_file(e.shared("salt")).unwrap();
+    e.store("salt", "salt");
+
+    let report = e.run(false, false);
+    assert_eq!((report.moved, report.linked, report.damaged), (2, 2, 0));
+    assert_eq!(std::fs::read_to_string(e.of(1, "new")).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(e.of(2, "salt")).unwrap(), "salt");
+    let damaged = e.of(2, "salt").with_extension("damaged");
+    assert!(!damaged.exists());
+    let accounts = e.accounts();
+    assert!(accounts.iter().all(|a| a.chunks_moved));
+    let stored: Vec<_> = accounts.iter().map(|a| a.stored_bytes).collect();
+    assert_eq!(stored, [2 * 1024, 3 * 1024]);
+
+    // Accounts that were moved are left alone.
+    assert_eq!(e.prepare().skipped, 2);
 }

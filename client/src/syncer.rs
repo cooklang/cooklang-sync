@@ -14,7 +14,7 @@ use log::{debug, error, trace, warn};
 use crate::chunker::{content_matches, estimated_chunk_size, is_listed, Chunker};
 use crate::connection::{get_connection, ConnectionPool};
 use crate::errors::SyncError;
-use crate::indexer::truncate_to_seconds;
+use crate::indexer::{ensure_folder_present, truncate_to_seconds};
 use crate::models;
 use crate::registry;
 use crate::remote::{CommitResultStatus, Remote, ResponseFileRecord};
@@ -593,6 +593,13 @@ async fn check_download(
                 }
             }
         }
+
+        // Files written to where a share or drive used to be would make the
+        // folder look present to the indexer.
+        ensure_folder_present(
+            storage_path,
+            registry::non_deleted(conn, namespace_id)?.len(),
+        )?;
 
         for d in batch {
             trace!("udpating downloaded files {:?}", d);

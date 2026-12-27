@@ -3,7 +3,7 @@ use futures::{
     SinkExt, StreamExt,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use path_slash::PathExt as _;
 use walkdir::WalkDir;
@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use log::debug;
+use log::{debug, warn};
 
 use crate::chunker;
 use crate::connection::{get_connection, ConnectionPool};
@@ -85,9 +85,12 @@ pub fn check_index_once(
     debug!("interval scan");
 
     let from_db = get_file_records_from_registry(pool, namespace_id)?;
-    let from_fs = get_file_records_from_disk(storage_path, namespace_id)?;
+    let (from_fs, unreadable) = get_file_records_from_disk(storage_path, namespace_id)?;
 
-    let (to_remove, to_add) = compare_records(from_db, from_fs, namespace_id);
+    // After the scan, so that a folder which went away during it is noticed.
+    ensure_folder_present(storage_path, from_db.len())?;
+
+    let (to_remove, to_add) = compare_records(from_db, from_fs, &unreadable, namespace_id);
 
     if !to_remove.is_empty() || !to_add.is_empty() {
         let conn = &mut get_connection(pool)?;
@@ -104,6 +107,43 @@ pub fn check_index_once(
     } else {
         Ok(false)
     }
+}
+
+/// Fails if the sync folder is gone or looks like the bare mountpoint of a
+/// share or drive that is not connected, while `recorded` files should be in
+/// it. Every one of them would be taken for deleted, and then be deleted from
+/// the server and from every other device.
+///
+/// A single recorded file is let through: deleting the only recipe is ordinary.
+/// Someone who does delete all of several has to leave a folder or a new file
+/// for the deletes to sync.
+pub(crate) fn ensure_folder_present(storage_path: &Path, recorded: usize) -> Result<(), SyncError> {
+    if recorded == 0 {
+        return Ok(());
+    }
+
+    let entries = std::fs::read_dir(storage_path)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| SyncError::from_io_error(storage_path, e))?;
+
+    // Hidden files don't count unless they are synced: macOS leaves a
+    // .DS_Store in empty folders.
+    let empty = entries.iter().all(|e| {
+        let name = e.file_name();
+        name.to_string_lossy().starts_with('.') && !chunker::is_listed(Path::new(&name))
+    });
+
+    if recorded > 1 && empty {
+        return Err(SyncError::from_io_error(
+            storage_path,
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("the folder is empty, but {recorded} synced files should be in it"),
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 fn filter_eligible(p: &Path) -> bool {
@@ -130,23 +170,40 @@ fn is_dot_dir(e: &walkdir::DirEntry) -> bool {
         && e.file_name().to_str().is_some_and(|s| s.starts_with('.'))
 }
 
-fn get_file_records_from_disk(base_path: &Path, namespace_id: i32) -> Result<DiskFiles, SyncError> {
+/// Lists the files in the sync folder, and the paths in it that could not be
+/// read: what is missing from the list below those may well be there.
+fn get_file_records_from_disk(
+    base_path: &Path,
+    namespace_id: i32,
+) -> Result<(DiskFiles, Vec<PathBuf>), SyncError> {
     let mut cache = HashMap::new();
+    let mut unreadable = Vec::new();
 
     let iter = WalkDir::new(base_path)
         .into_iter()
-        .filter_entry(|e| !(e.file_type().is_dir() && is_dot_dir(e)))
-        .filter_map(|e| e.ok())
-        .map(|p| p.into_path())
-        .filter(|p| filter_eligible(p));
+        .filter_entry(|e| !(e.file_type().is_dir() && is_dot_dir(e)));
 
-    for p in iter {
+    for entry in iter {
+        let p = match entry {
+            Ok(entry) => entry.into_path(),
+            Err(e) => {
+                warn!("can't read a part of the sync folder: {}", e);
+                // An error without a path could be about anything in it.
+                let path = e.path().unwrap_or(base_path);
+                unreadable.push(path.strip_prefix(base_path)?.to_path_buf());
+                continue;
+            }
+        };
+        if !filter_eligible(&p) {
+            continue;
+        }
+
         let record = build_file_record(&p, base_path, namespace_id)?;
 
         cache.insert(record.path.clone(), record);
     }
 
-    Ok(cache)
+    Ok((cache, unreadable))
 }
 
 fn get_file_records_from_registry(
@@ -167,6 +224,7 @@ fn get_file_records_from_registry(
 fn compare_records(
     from_db: DBFiles,
     from_fs: DiskFiles,
+    unreadable: &[PathBuf],
     namespace_id: i32,
 ) -> (Vec<DeleteForm>, Vec<CreateForm>) {
     let mut to_remove: Vec<DeleteForm> = Vec::new();
@@ -192,7 +250,9 @@ fn compare_records(
             // every device (0.6.2 did that to the HEIC and WebP images that
             // 0.6.3 started to sync).
             None => {
-                if chunker::is_listed(Path::new(p)) {
+                if unreadable.iter().any(|dir| Path::new(p).starts_with(dir)) {
+                    debug!("leaving {:?} alone: its folder can't be read", p);
+                } else if chunker::is_listed(Path::new(p)) {
                     to_remove.push(build_delete_form(db_file, namespace_id));
                 } else {
                     debug!(
@@ -351,7 +411,7 @@ mod tests {
         fs::create_dir_all(base.join(".git")).expect("mkdir .git");
         File::create(base.join(".git/config.yaml")).expect("create config");
 
-        let records = get_file_records_from_disk(base, 1).expect("walk");
+        let (records, _) = get_file_records_from_disk(base, 1).expect("walk");
 
         assert_eq!(records.len(), 1, "expected exactly one record; got {:?}", records.keys().collect::<Vec<_>>());
         assert!(records.contains_key("recipes/dinner.cook"), "normal recipe must be indexed; got {:?}", records.keys().collect::<Vec<_>>());
@@ -369,7 +429,7 @@ mod tests {
         fs::create_dir_all(base.join("recipes/.cache")).expect("mkdir nested");
         File::create(base.join("recipes/.cache/x.cook")).expect("create nested file");
 
-        let records = get_file_records_from_disk(base, 1).expect("walk");
+        let (records, _) = get_file_records_from_disk(base, 1).expect("walk");
         assert!(
             records.is_empty(),
             "nested dot-dir contents must be skipped; got {:?}",
@@ -388,7 +448,7 @@ mod tests {
 
         File::create(base.join(".shopping-list")).expect("create dotfile");
 
-        let records = get_file_records_from_disk(base, 1).expect("walk");
+        let (records, _) = get_file_records_from_disk(base, 1).expect("walk");
 
         assert_eq!(records.len(), 1, "expected exactly one record; got {:?}", records.keys().collect::<Vec<_>>());
         assert!(records.contains_key(".shopping-list"), "whitelisted root dotfile must be indexed; got {:?}", records.keys().collect::<Vec<_>>());
@@ -405,7 +465,7 @@ mod tests {
         fs::create_dir_all(&hidden_root).expect("mkdir hidden root");
         File::create(hidden_root.join("r.cook")).expect("create cook in hidden root");
 
-        let records = get_file_records_from_disk(&hidden_root, 1).expect("walk");
+        let (records, _) = get_file_records_from_disk(&hidden_root, 1).expect("walk");
 
         assert_eq!(records.len(), 1, "expected exactly one record; got {:?}", records.keys().collect::<Vec<_>>());
         assert!(records.contains_key("r.cook"), "file inside hidden storage root must be indexed; got {:?}", records.keys().collect::<Vec<_>>());

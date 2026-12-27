@@ -6,6 +6,7 @@
 mod common;
 
 use cooklang_sync_client::connection::get_connection;
+use cooklang_sync_client::errors::SyncError;
 use cooklang_sync_client::indexer::check_index_once;
 use cooklang_sync_client::models::{CreateForm, FileRecord};
 use cooklang_sync_client::registry;
@@ -356,4 +357,113 @@ fn check_index_once_on_empty_dir_is_noop() {
     let conn = &mut get_connection(&pool).expect("checkout");
     let rows = registry::non_deleted(conn, 1).expect("non_deleted");
     assert!(rows.is_empty(), "empty dir must not produce any registry rows");
+}
+
+/// Paths recorded as deleted, whether or not the server knows yet.
+fn tombstones(pool: &cooklang_sync_client::connection::ConnectionPool) -> Vec<String> {
+    let conn = &mut get_connection(pool).unwrap();
+    let mut paths: Vec<String> = file_records::table
+        .filter(file_records::deleted.eq(true))
+        .select(file_records::path)
+        .load(conn)
+        .unwrap();
+    paths.sort();
+    paths
+}
+
+// A disconnected share or drive looks like a folder whose files were all
+// deleted. Taking it for that deletes them from every device.
+
+#[test]
+fn check_index_once_fails_without_deleting_when_the_folder_is_gone() {
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let share = storage_dir();
+    let storage = share.path().join("recipes");
+    fs::create_dir(&storage).unwrap();
+    fs::write(storage.join("a.cook"), b"a").unwrap();
+    assert!(check_index_once(&pool, &storage, NS).unwrap());
+
+    fs::remove_dir_all(&storage).unwrap();
+
+    let err = check_index_once(&pool, &storage, NS).expect_err("a missing folder is an error");
+    assert!(
+        matches!(&err, SyncError::IoError { source, .. } if source.kind() == std::io::ErrorKind::NotFound),
+        "got {err:?}"
+    );
+    assert!(tombstones(&pool).is_empty());
+}
+
+#[test]
+fn check_index_once_fails_without_deleting_when_the_folder_is_a_bare_mountpoint() {
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    let a = write(&storage, "a.cook", b"a");
+    let b = write(&storage, "b.cook", b"b");
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+
+    fs::remove_file(a).unwrap();
+    fs::remove_file(b).unwrap();
+    // Finder leaves one behind; it says nothing about the recipes.
+    write(&storage, ".DS_Store", b"x");
+
+    let err = check_index_once(&pool, storage.path(), NS).expect_err("an emptied folder is an error");
+    assert!(
+        matches!(&err, SyncError::IoError { source, .. } if source.kind() == std::io::ErrorKind::NotFound),
+        "got {err:?}"
+    );
+    assert!(tombstones(&pool).is_empty());
+}
+
+#[test]
+fn check_index_once_deletes_everything_when_a_subfolder_shows_the_folder_is_there() {
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    let a = write(&storage, "soups/a.cook", b"a");
+    let b = write(&storage, "soups/b.cook", b"b");
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+
+    fs::remove_file(a).unwrap();
+    fs::remove_file(b).unwrap();
+
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+    assert_eq!(tombstones(&pool), ["soups/a.cook", "soups/b.cook"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_index_once_keeps_files_of_a_subfolder_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    write(&storage, "soups/a.cook", b"a");
+    // Shares the prefix, not the folder.
+    let gone = write(&storage, "soups-old.cook", b"b");
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+
+    let soups = storage.path().join("soups");
+    fs::remove_file(gone).unwrap();
+    fs::set_permissions(&soups, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&soups).is_ok() {
+        return; // root reads it anyway
+    }
+    let scan = check_index_once(&pool, storage.path(), NS);
+    fs::set_permissions(&soups, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(scan.unwrap());
+    assert_eq!(tombstones(&pool), ["soups-old.cook"]);
+}
+
+#[test]
+fn check_index_once_counts_synced_dotfiles_as_content() {
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let storage = storage_dir();
+    write(&storage, ".shopping-list", b"eggs");
+    let gone = write(&storage, "a.cook", b"a");
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+
+    fs::remove_file(gone).unwrap();
+
+    assert!(check_index_once(&pool, storage.path(), NS).unwrap());
+    assert_eq!(tombstones(&pool), ["a.cook"]);
 }

@@ -1258,3 +1258,45 @@ async fn a_chunk_id_too_short_to_name_one_content_is_refused() {
     assert!(sandbox.tracked().is_empty());
     assert_eq!(sandbox.read("a.cook"), None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_download_once_writes_nothing_into_a_bare_mountpoint() {
+    // One file written there would make the folder look used again, and the
+    // next scan would take every other file for deleted.
+    let (ids, content) = text_chunks("Eggs\n").await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "id": 11, "path": "new.cook", "deleted": false, "chunk_ids": ids.join(",") }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chunks/download"))
+        .respond_with(ChunkStore { chunks: content, fail_on: None })
+        .mount(&server)
+        .await;
+
+    let (pool, _db_dir) = common::fresh_client_pool();
+    let mountpoint = tempfile::TempDir::new().unwrap();
+    {
+        let conn = &mut get_connection(&pool).unwrap();
+        registry::create(conn, &[sample_create("a.cook", 1), sample_create("b.cook", 1)]).unwrap();
+    }
+    let chunker = Chunker::new(InMemoryCache::new(100, 1_000_000), mountpoint.path().to_path_buf());
+
+    let result = check_download_once(
+        &pool,
+        Arc::new(Mutex::new(chunker)),
+        &Remote::new(&server.uri(), TOKEN),
+        mountpoint.path(),
+        NS,
+    )
+    .await;
+
+    assert!(matches!(result, Err(SyncError::IoError { .. })), "got {result:?}");
+    assert!(!mountpoint.path().join("new.cook").exists());
+    let conn = &mut get_connection(&pool).unwrap();
+    assert!(!registry::is_tracked(conn, NS, "new.cook").unwrap());
+}
